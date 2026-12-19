@@ -1,0 +1,21 @@
+# Gradle and Kotlin
+.gradle/
+.kotlin/
+build/
+
+# Machine-specific (holds the local SDK path)
+local.properties
+
+# IDE
+.idea/
+*.iml
+.DS_Store
+
+# Built apps: attach them to a GitHub release instead
+*.apk
+*.aab
+
+# Signing keys never go in the repository
+*.jks
+*.keystore
+*.p12

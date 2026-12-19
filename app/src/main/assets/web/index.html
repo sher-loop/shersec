@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#0b0d12">
+<meta name="referrer" content="no-referrer">
+<title>SherSec · web panel</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<noscript><p class="noscript">The SherSec web panel needs JavaScript.</p></noscript>
+
+<section id="login" class="login" hidden>
+  <form id="login-form" class="login-card">
+    <div class="brand big"><img src="/favicon.svg" alt="" width="34" height="34"><span><b>Sher</b><i>Sec</i></span></div>
+    <input type="text" name="username" value="SherSec" autocomplete="username" hidden>
+    <label for="pw" class="label">Password</label>
+    <div class="pw-wrap">
+      <input id="pw" name="password" type="password" class="pw" autocomplete="current-password" maxlength="128" aria-describedby="login-err">
+      <button id="pw-eye" class="pw-eye" type="button" aria-pressed="false">Show</button>
+    </div>
+    <button id="login-btn" class="btn primary wide" type="submit">Log in</button>
+    <p id="login-err" class="err" role="alert"></p>
+  </form>
+</section>
+
+<div id="app" class="app" hidden>
+  <aside id="side" class="side" aria-label="Navigation">
+    <div class="brand"><img src="/favicon.svg" alt="" width="28" height="28"><span><b>Sher</b><i>Sec</i></span></div>
+    <div id="side-net" class="side-net"></div>
+    <nav id="nav" class="nav"></nav>
+    <div class="side-foot">
+      <div id="side-status" class="side-status"></div>
+      <button id="logout" class="btn wide" type="button">Log out</button>
+    </div>
+  </aside>
+  <div class="scrim" id="scrim"></div>
+  <div class="content">
+    <header class="topbar">
+      <button id="menu" class="icon-btn" type="button" aria-label="Menu"></button>
+      <div class="brand small"><img src="/favicon.svg" alt="" width="22" height="22"><span><b>Sher</b><i>Sec</i></span></div>
+      <span id="top-live" class="top-live"></span>
+    </header>
+    <div id="offline" class="offline" hidden>Can't reach the phone. Retrying…</div>
+    <main id="main" class="main"></main>
+  </div>
+  <div id="dscrim" class="dscrim" hidden></div>
+  <aside id="drawer" class="drawer" hidden aria-label="Device details"></aside>
+</div>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+<textarea id="clip" class="clip" aria-hidden="true" tabindex="-1"></textarea>
+</body>
+</html>

@@ -1,0 +1,8 @@
+<resources>
+    <!-- Window colours before Compose draws: the default (Noir) theme. MainActivity applies the chosen theme at once. -->
+    <style name="Theme.SherSec" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#FF000000</item>
+        <item name="android:statusBarColor">#FF000000</item>
+        <item name="android:navigationBarColor">#FF000000</item>
+    </style>
+</resources>

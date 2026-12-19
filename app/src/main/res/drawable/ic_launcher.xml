@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Legacy launcher icon (Android 7): rounded tile with the SherSec mark. Android 8+ uses drawable-v26. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#FF12151C"
+        android:pathData="M28,8h52a20,20 0,0 1,20 20v52a20,20 0,0 1,-20 20h-52a20,20 0,0 1,-20 -20v-52a20,20 0,0 1,20 -20z" />
+    <path android:fillColor="#14FFFFFF"
+        android:pathData="M50,32a18,18 0,1 1,0 36a18,18 0,1 1,0 -36z" />
+    <path android:strokeColor="#FF8C7F70" android:strokeWidth="1.6" android:strokeLineCap="round"
+        android:pathData="M43,46L57,43M57,43L51,57M51,57L43,46" />
+    <path android:fillColor="#FFD9A441" android:pathData="M43,43a3,3 0,1 1,0 6a3,3 0,1 1,0 -6z" />
+    <path android:fillColor="#FFD9A441" android:pathData="M51,54a3,3 0,1 1,0 6a3,3 0,1 1,0 -6z" />
+    <path android:fillColor="#FFE0475B" android:pathData="M57,39.5a3.5,3.5 0,1 1,0 7a3.5,3.5 0,1 1,0 -7z" />
+    <path android:strokeColor="#FFF2EDE4" android:strokeWidth="4" android:fillColor="#00000000"
+        android:pathData="M50,32a18,18 0,1 1,0 36a18,18 0,1 1,0 -36z" />
+    <path android:strokeColor="#FFD9A441" android:strokeWidth="7" android:strokeLineCap="round"
+        android:pathData="M63.5,63.5L75,75" />
+</vector>
