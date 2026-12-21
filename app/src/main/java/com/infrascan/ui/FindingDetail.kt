@@ -36,6 +36,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.infrascan.data.Glyphs
 import com.infrascan.net.Severity
+import com.infrascan.net.Verify
+import com.infrascan.net.forHost
 import com.infrascan.vuln.FindingFilter
 import com.infrascan.vuln.Groups
 import com.infrascan.vuln.RuleAction
@@ -105,7 +107,7 @@ fun FindingDetail(ref: DetailRef, s: UiState, vm: AppViewModel) {
                             DeviceGlyph(h.type, color = C.Accent, size = 18.dp)
                             Spacer(Modifier.width(8.dp))
                             Column(Modifier.weight(1f)) {
-                                Text(h.title(s.labels[h.key]) ?: h.vendor ?: "Unknown device", color = C.White, fontWeight = FontWeight.Bold, fontSize = 12.sp,
+                                Text(h.nameOrKind(s.labels.forHost(h)), color = C.White, fontWeight = FontWeight.Bold, fontSize = 12.sp,
                                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(h.ip + (f.port?.let { ":$it" } ?: ""), color = C.Mid, fontSize = 11.sp, fontFamily = Mono)
                             }
@@ -114,6 +116,17 @@ fun FindingDetail(ref: DetailRef, s: UiState, vm: AppViewModel) {
                         if (f.title != g.title) Text(f.title, color = C.Mid, fontSize = 10.sp, modifier = Modifier.padding(top = 4.dp))
                         f.evidence?.let { Spacer(Modifier.height(6.dp)); Evidence(it) }
                         f.suppressed?.let { Text(it, color = C.Dim, fontSize = 10.sp, modifier = Modifier.padding(top = 4.dp)) }
+                        // Verify this finding live (non-intrusive re-check) and open a web service in the browser.
+                        val vkey = vm.verifyKey(g.key, h)
+                        val running = vkey in s.verifying
+                        Spacer(Modifier.height(8.dp))
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (!h.isSelf) Act(if (running) "Checking…" else "Verify now", icon = Glyphs.SHIELD_OK) {
+                                if (!running) vm.verifyFinding(h, f)
+                            }
+                            Verify.webUrl(h, f.port)?.let { url -> Act("Open in browser", icon = Glyphs.GLOBE) { vm.openUrl(url) } }
+                        }
+                        s.verifyResults[vkey]?.let { r -> Spacer(Modifier.height(6.dp)); VerifyResultView(r) }
                     }
                 }
             }
@@ -187,5 +200,33 @@ fun FindingDetail(ref: DetailRef, s: UiState, vm: AppViewModel) {
             }
         }
         item { Spacer(Modifier.height(30.dp)) }
+    }
+}
+
+@Composable
+private fun VerifyResultView(r: Verify.Result) {
+    val color = when (r.status) {
+        Verify.Status.CONFIRMED -> C.sev(Severity.HIGH)
+        Verify.Status.VERSION_ONLY, Verify.Status.SUPPRESSED -> C.sev(Severity.MEDIUM)
+        Verify.Status.NEEDS_SCAN, Verify.Status.NEEDS_CREDS -> C.sev(Severity.LOW)
+        Verify.Status.NOT_CONFIRMED -> C.Mid
+    }
+    val label = when (r.status) {
+        Verify.Status.CONFIRMED -> "CONFIRMED"
+        Verify.Status.VERSION_ONLY -> "VERSION ONLY"
+        Verify.Status.SUPPRESSED -> "HIDDEN BY RULE"
+        Verify.Status.NOT_CONFIRMED -> "NOT CONFIRMED"
+        Verify.Status.NEEDS_SCAN -> "SCAN FIRST"
+        Verify.Status.NEEDS_CREDS -> "NEEDS SSH LOGIN"
+    }
+    Column(Modifier.fillMaxWidth().card(color).padding(8.dp)) {
+        Tag(label, inverted = r.status == Verify.Status.CONFIRMED, color = color)
+        Spacer(Modifier.height(4.dp))
+        Text(r.headline, color = C.Fg, fontSize = 11.sp)
+        r.evidence?.let { Spacer(Modifier.height(4.dp)); Evidence(it) }
+        if (r.facts.isNotEmpty()) {
+            Spacer(Modifier.height(4.dp))
+            r.facts.forEach { Text(it, color = C.Dim, fontSize = 10.sp, fontFamily = Mono, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+        }
     }
 }

@@ -9,6 +9,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -43,16 +45,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
-import com.infrascan.data.ExportFormat
-import com.infrascan.data.ListFormat
 import com.infrascan.data.Fmt
 import com.infrascan.data.Glyphs
+import com.infrascan.data.LogFilter
 import com.infrascan.data.Palettes
 import com.infrascan.net.Host
 import com.infrascan.net.NetInfo
 import com.infrascan.net.Oui
 import com.infrascan.net.ScanRecord
 import com.infrascan.net.Severity
+import com.infrascan.net.forHost
 import com.infrascan.vuln.Templates
 import com.infrascan.vuln.Vuln
 import kotlinx.coroutines.delay
@@ -82,6 +84,10 @@ fun ToolsScreen(s: UiState, vm: AppViewModel) {
                 Text(kind.about, color = C.Dim, fontSize = 12.sp)
                 Spacer(Modifier.height(10.dp))
                 TermField(s.toolInput, vm::setToolInput, kind.hint, Modifier.fillMaxWidth(), onDone = { vm.runTool() })
+                if (s.toolMacFor != null) {
+                    Spacer(Modifier.height(8.dp))
+                    TermField(s.toolMac, vm::setToolMac, "MAC address of ${s.toolMacFor}", Modifier.fillMaxWidth(), onDone = { vm.runTool() }, icon = Glyphs.CARD)
+                }
                 Spacer(Modifier.height(8.dp))
                 QuickTargets(s, vm) { picker = true }
                 PortChips(s, vm)
@@ -243,7 +249,7 @@ private fun HostPicker(s: UiState, kind: ToolKind, onDismiss: () -> Unit, onPick
                 Spacer(Modifier.height(8.dp))
                 val ql = q.trim().lowercase()
                 val list = s.hostList.filter { h ->
-                    ql.isEmpty() || listOfNotNull(h.ip, h.hostname, h.vendor, s.labels[h.key], h.mac).any { ql in it.lowercase() }
+                    ql.isEmpty() || listOfNotNull(h.ip, h.vendor, h.nameOrKind(s.labels.forHost(h)), h.hostname, h.mac).any { ql in it.lowercase() }
                 }
                 LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     items(list, key = { it.ip }) { h ->
@@ -252,9 +258,9 @@ private fun HostPicker(s: UiState, kind: ToolKind, onDismiss: () -> Unit, onPick
                                 DeviceGlyph(h.type, color = if (h.isGateway || h.isSelf) C.Accent else C.Fg, size = 20.dp)
                                 Spacer(Modifier.width(10.dp))
                                 Column(Modifier.weight(1f)) {
-                                    Text(h.title(s.labels[h.key]) ?: h.vendor ?: "Unknown device", color = C.White, fontSize = 13.sp,
+                                    Text(h.nameOrKind(s.labels.forHost(h)), color = C.White, fontSize = 13.sp,
                                         fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text(h.ip + (if (kind.target == ToolTarget.MAC) h.mac?.let { "  ·  $it" } ?: "  ·  no MAC" else ""),
+                                    Text(h.ip + (if (kind.target == ToolTarget.MAC) h.mac?.let { "  ·  $it" }.orEmpty() else ""),
                                         color = C.Mid, fontSize = 11.sp, fontFamily = Mono)
                                 }
                                 Text("${h.openPorts.size} ports", color = C.Dim, fontSize = 10.sp)
@@ -304,26 +310,32 @@ private fun WifiPanel(s: UiState) {
 
 @Composable
 fun HistoryScreen(s: UiState, vm: AppViewModel) {
-    var exportFor by remember { mutableStateOf<Long?>(null) }
-    var q by remember { mutableStateOf("") }
-    val ql = q.trim().lowercase()
-    val list = s.history.filter { r ->
-        ql.isEmpty() || listOfNotNull(r.network.ssid, r.network.cidr, r.network.mode, Templates.byId(r.policy ?: "discovery").name, Fmt.dateTime(r.startedAt))
-            .any { ql in it.lowercase() }
-    }
+    val f = remember(s.history, s.logFilter) { s.logFilter.on(s.history) }
+    // Each filter offers what the other one leaves.
+    val networks = remember(s.history, f.type) { LogFilter.networks(LogFilter(type = f.type).apply(s.history)).map { (name, n) -> Option(name, name, n) } }
+    val types = remember(s.history, f.network) { LogFilter.types(LogFilter(network = f.network).apply(s.history)).map { (t, n) -> Option(t.id, t.name, n, Glyphs.template(t.id)) } }
+    val list = remember(s.history, f) { f.apply(s.history) }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (s.history.isNotEmpty()) item {
-            val networks = s.history.map { it.network.networkKey }.distinct().size
             val last = s.history.first()
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 StatTile("SCANS", "${s.history.size}", Modifier.weight(1f))
-                StatTile("NETWORKS", "$networks", Modifier.weight(1f))
+                StatTile("NETWORKS", "${LogFilter.networks(s.history).size}", Modifier.weight(1f))
                 StatTile("LAST SCAN", Fmt.ago(last.startedAt).replace(" ago", ""), Modifier.weight(1.3f))
                 StatTile("TOTAL TIME", Fmt.duration(s.history.sumOf { it.durationMs }), Modifier.weight(1.3f))
             }
         }
-        if (s.history.size > 3) item { TermField(q, { q = it }, "Search network, policy or date", Modifier.fillMaxWidth(), icon = Glyphs.LENS) }
+        if (s.history.isNotEmpty()) item {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Selector(Glyphs.WIFI, "All networks", networks, f.network, Modifier.weight(1f)) { vm.setLogFilter(f.copy(network = it)) }
+                Selector(Glyphs.SCAN, "All scan types", types, f.type, Modifier.weight(1f)) { vm.setLogFilter(f.copy(type = it)) }
+            }
+        }
+        if (s.history.size > 3) item {
+            TermField(f.query, { vm.setLogFilter(f.copy(query = it)) }, "Search network, scan type or date", Modifier.fillMaxWidth(), icon = Glyphs.LENS)
+        }
         if (s.history.isEmpty()) item { EmptyState(Glyphs.CLOCK, "NO SAVED SCANS", "Finished scans appear here.") }
+        else if (list.isEmpty()) item { EmptyState(Glyphs.FILTER, "NO MATCHES", "No saved scan matches the filters.") }
         var lastDay: String? = null
         list.forEach { r ->
             val day = Fmt.dayLabel(r.startedAt)
@@ -331,16 +343,18 @@ fun HistoryScreen(s: UiState, vm: AppViewModel) {
                 lastDay = day
                 item(key = "day-$day-${r.id}") { SectionLabel(day.uppercase(), Modifier.padding(top = 6.dp, start = 2.dp)) }
             }
-            item(key = r.id) { ScanCard(r, s, vm, exportFor == r.id) { exportFor = if (exportFor == r.id) null else r.id } }
+            item(key = r.id) { ScanCard(r, s, vm) }
         }
         item { Spacer(Modifier.height(30.dp)) }
     }
 
-    s.compare?.let { CompareDialog(it, s) { vm.closeCompare() } }
+    s.compare?.let { CompareDialog(it) { vm.closeCompare() } }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ScanCard(r: ScanRecord, s: UiState, vm: AppViewModel, exporting: Boolean, onExport: () -> Unit) {
+private fun ScanCard(r: ScanRecord, s: UiState, vm: AppViewModel) {
+    val type = LogFilter.typeOf(r)
     var confirmDelete by remember { mutableStateOf(false) }
     LaunchedEffect(confirmDelete) { if (confirmDelete) { delay(4000); confirmDelete = false } }
     val count = { sev: Severity -> r.hosts.sumOf { h -> h.activeFindings.count { it.severity == sev } } }
@@ -349,14 +363,16 @@ private fun ScanCard(r: ScanRecord, s: UiState, vm: AppViewModel, exporting: Boo
     Column(Modifier.fillMaxWidth().card(if (onScreen) C.Accent else null).padding(12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(38.dp).clip(C.small).background(C.Bg, C.small).border(1.dp, C.Line2, C.small), contentAlignment = Alignment.Center) {
-                Glyph(if (r.network.mode != null) Glyphs.SELF else Glyphs.WIFI, color = C.Accent, size = 20.dp)
+                Glyph(Glyphs.template(type.id), color = C.Accent, size = 20.dp)
             }
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
-                Text(r.network.mode?.let { "$it · this phone" } ?: r.network.ssid ?: r.network.cidr ?: "Network", fontWeight = FontWeight.Bold,
-                    color = C.White, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text("${Templates.byId(r.policy ?: "discovery").name} · ${r.network.cidr ?: "—"}", color = C.Dim, fontSize = 11.sp,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(r.network.label, fontWeight = FontWeight.Bold, color = C.White, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.height(3.dp))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Tag(type.name.uppercase(), inverted = true)
+                    r.scope?.takeIf { it != r.network.label }?.let { Text(it, color = C.Dim, fontSize = 11.sp, maxLines = 1) }
+                }
             }
             Column(Modifier.width(56.dp), horizontalAlignment = Alignment.End) {
                 if (worst != null) SevTag(worst) else Tag("CLEAN", color = C.Ok)
@@ -378,16 +394,12 @@ private fun ScanCard(r: ScanRecord, s: UiState, vm: AppViewModel, exporting: Boo
         }
         Spacer(Modifier.height(6.dp))
         Rule()
-        Row(Modifier.fillMaxWidth().padding(top = 2.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+        FlowRow(Modifier.fillMaxWidth().padding(top = 2.dp), horizontalArrangement = Arrangement.SpaceBetween) {
             Act("Open", icon = Glyphs.CHEVRON_RIGHT) { vm.openHistory(r) }
-            Act("Export", icon = Glyphs.DOWNLOAD) { onExport() }
+            ExportMenu(onReport = { vm.export(it, r) }, onDevices = { vm.exportDevices(it, r) }) { open -> Act("Export", icon = Glyphs.DOWNLOAD, onClick = open) }
             Act("Compare", icon = Glyphs.COMPARE) { vm.compare(r) }
             if (confirmDelete) Act("Confirm", icon = Glyphs.TRASH) { vm.deleteHistory(r); confirmDelete = false }
             else Act("Delete", dim = true, icon = Glyphs.TRASH) { confirmDelete = true }
-        }
-        if (exporting) {
-            Spacer(Modifier.height(8.dp))
-            ExportChoices(onDevices = { vm.exportDevices(it, r); onExport() }, onReport = { vm.export(it, r); onExport() })
         }
     }
 }
@@ -402,45 +414,8 @@ private fun TimeRow(icon: String, k: String, v: String) {
     }
 }
 
-/**
- * Export choices in two aligned rows: the device list (IP, hostname, MAC, vendor, OS, ports...)
- * and the full report.
- */
 @Composable
-fun ExportChoices(onDevices: (ListFormat) -> Unit, onReport: (ExportFormat) -> Unit) {
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        ExportLine("DEVICES", ListFormat.entries.map { f -> f.name to { onDevices(f) } })
-        ExportLine("REPORT", ExportFormat.entries.map { f -> f.name to { onReport(f) } })
-    }
-}
-
-/** A label column, then [SLOTS] equal button slots, so the rows line up whatever their button count. */
-@Composable
-private fun ExportLine(label: String, buttons: List<Pair<String, () -> Unit>>) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text(label, color = C.Dim, fontSize = 10.sp, letterSpacing = 1.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(60.dp))
-        buttons.forEachIndexed { i, (text, onClick) -> FormatButton(text, Modifier.weight(1f), primary = i == 0, onClick = onClick) }
-        repeat(SLOTS - buttons.size) { Spacer(Modifier.weight(1f)) }
-    }
-}
-
-private const val SLOTS = 4
-
-@Composable
-private fun FormatButton(text: String, modifier: Modifier, primary: Boolean, onClick: () -> Unit) {
-    Box(
-        modifier.clip(C.small).background(if (primary) C.Accent else Color.Transparent, C.small)
-            .border(1.dp, if (primary || C.cyber) C.Accent else C.Accent.copy(alpha = 0.55f), C.small)
-            .clickable(onClick = onClick).padding(vertical = 9.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(text, color = if (primary) C.OnAccent else if (C.cyber) C.White else C.Accent, fontWeight = FontWeight.Bold,
-            fontSize = 12.sp, letterSpacing = 0.5.sp, maxLines = 1)
-    }
-}
-
-@Composable
-private fun CompareDialog(c: CompareResult, s: UiState, onClose: () -> Unit) {
+private fun CompareDialog(c: CompareResult, onClose: () -> Unit) {
     Dialog(onDismissRequest = onClose) {
         Column(Modifier.fillMaxWidth().heightIn(max = 640.dp).clip(C.shape).background(C.Bg, C.shape).border(1.dp, C.Line2, C.shape).padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -462,14 +437,14 @@ private fun CompareDialog(c: CompareResult, s: UiState, onClose: () -> Unit) {
                     val d = c.diff
                     val nothing = (d == null || d.isEmpty) && c.newFindings.isEmpty() && c.fixed.isEmpty()
                     if (nothing) Text("No changes: same devices, ports and findings.", color = C.Ok, fontSize = 13.sp)
-                    d?.added?.takeIf { it.isNotEmpty() }?.let { l -> CompareSection("NEW DEVICES · ${l.size}") { l.forEach { h -> CompareHost("+", h, s, C.Accent, null) } } }
-                    d?.removed?.takeIf { it.isNotEmpty() }?.let { l -> CompareSection("GONE · ${l.size}") { l.forEach { h -> CompareHost("−", h, s, C.Dim, null) } } }
-                    d?.portChanges?.takeIf { it.isNotEmpty() }?.let { l -> CompareSection("PORT CHANGES · ${l.size}") { l.forEach { (h, ch) -> CompareHost("~", h, s, C.Mid, ch) } } }
+                    d?.added?.takeIf { it.isNotEmpty() }?.let { l -> CompareSection("NEW DEVICES · ${l.size}") { l.forEach { h -> CompareHost("+", h, c, C.Accent, null) } } }
+                    d?.removed?.takeIf { it.isNotEmpty() }?.let { l -> CompareSection("GONE · ${l.size}") { l.forEach { h -> CompareHost("−", h, c, C.Dim, null) } } }
+                    d?.portChanges?.takeIf { it.isNotEmpty() }?.let { l -> CompareSection("PORT CHANGES · ${l.size}") { l.forEach { (h, ch) -> CompareHost("~", h, c, C.Mid, ch) } } }
                     if (c.newFindings.isNotEmpty()) CompareSection("NEW FINDINGS · ${c.newFindings.size}") {
-                        c.newFindings.sortedByDescending { it.second.severity.ordinal }.forEach { (h, f) -> FindingLine(h, f.severity, f.title, s) }
+                        c.newFindings.sortedByDescending { it.second.severity.ordinal }.forEach { (h, f) -> FindingLine(h, f.severity, f.title, c) }
                     }
                     if (c.fixed.isNotEmpty()) CompareSection("FIXED · ${c.fixed.size}") {
-                        c.fixed.sortedByDescending { it.second.severity.ordinal }.forEach { (h, f) -> FindingLine(h, f.severity, f.title, s, fixed = true) }
+                        c.fixed.sortedByDescending { it.second.severity.ordinal }.forEach { (h, f) -> FindingLine(h, f.severity, f.title, c, fixed = true) }
                     }
                 }
             }
@@ -486,26 +461,26 @@ private fun CompareSection(title: String, content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun CompareHost(mark: String, h: Host, s: UiState, color: Color, note: String?) {
+private fun CompareHost(mark: String, h: Host, c: CompareResult, color: Color, note: String?) {
     Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(mark, color = color, fontWeight = FontWeight.Bold, modifier = Modifier.width(16.dp))
         DeviceGlyph(h.type, color = color, size = 16.dp)
         Spacer(Modifier.width(8.dp))
         Column(Modifier.weight(1f)) {
-            Text(h.title(s.labels[h.key]) ?: h.vendor ?: "Unknown device", color = C.White, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(h.nameOrKind(c.labels.forHost(h)), color = C.White, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(h.ip + (note?.let { "  ·  $it" } ?: ""), color = C.Dim, fontSize = 11.sp, fontFamily = Mono, maxLines = 2)
         }
     }
 }
 
 @Composable
-private fun FindingLine(h: Host, sev: Severity, title: String, s: UiState, fixed: Boolean = false) {
+private fun FindingLine(h: Host, sev: Severity, title: String, c: CompareResult, fixed: Boolean = false) {
     Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
         SevTag(sev)
         Spacer(Modifier.width(8.dp))
         Column(Modifier.weight(1f)) {
             Text(title, color = if (fixed) C.Dim else C.White, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text("${h.title(s.labels[h.key]) ?: h.vendor ?: "device"} · ${h.ip}", color = C.Dim, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text("${h.nameOrKind(c.labels.forHost(h))} · ${h.ip}", color = C.Dim, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         if (fixed) Glyph(Glyphs.CHECK, color = C.Ok, size = 16.dp)
     }

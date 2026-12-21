@@ -141,8 +141,12 @@ object Checks {
     fun certFacts(port: Int, c: X509Certificate, chain: Array<X509Certificate>): Map<String, String> {
         val f = LinkedHashMap<String, String>()
         fun cn(dn: String) = Regex("CN=([^,]+)").find(dn)?.groupValues?.get(1) ?: dn.take(80)
+        // Organisation: firewalls and access points sign their factory certificates in their maker's name.
+        fun org(dn: String) = Regex("(?:^|,)O=((?:\\\\,|[^,])+)").find(dn)?.groupValues?.get(1)?.replace("\\,", ",")?.trim()?.take(80)
         f["tls.$port.subject"] = cn(c.subjectX500Principal.name)
         f["tls.$port.issuer"] = cn(c.issuerX500Principal.name)
+        org(c.subjectX500Principal.name)?.let { f["tls.$port.org"] = it }
+        org(c.issuerX500Principal.name)?.let { f["tls.$port.issuerOrg"] = it }
         f["tls.$port.notBefore"] = c.notBefore.time.toString()
         f["tls.$port.notAfter"] = c.notAfter.time.toString()
         f["tls.$port.sigAlg"] = c.sigAlgName
@@ -242,6 +246,17 @@ object Checks {
         root.header("Location")?.let { f["$k.location"] = it.take(120) }
         val title = TITLE.find(root.body)?.groupValues?.get(1)?.replace(Regex("\\s+"), " ")?.trim()?.take(80)
         title?.let { f["$k.title"] = it }
+        // Admin and VPN pages often answer "/" with a redirect to their login page: follow one, on the same host and port.
+        val hop = (if (root.status in 300..399) root.header("Location") else null) ?: jsRedirect(root.body)
+        hop?.let { sameHostPath(it.trim(), ip, port, tls) }?.takeIf { it != "/" }?.let { path ->
+            f["$k.landing"] = path.take(120)
+            request(ip, port, tls, "GET", path, timeoutMs, 32768)?.let { r ->
+                if (title == null) TITLE.find(r.body)?.groupValues?.get(1)?.replace(Regex("\\s+"), " ")?.trim()?.take(80)
+                    ?.takeIf { it.isNotEmpty() }?.let { f["$k.title"] = it }
+                if (f["$k.server"] == null) r.header("Server")?.let { f["$k.server"] = it.take(100) }
+                if (!tls && r.status in 200..299 && Regex("(?i)<input[^>]+type=[\"']?password").containsMatchIn(r.body)) f["$k.loginForm"] = "true"
+            }
+        }
 
         val ctype = root.header("Content-Type").orEmpty().lowercase()
         val html = "html" in ctype || root.body.trimStart().startsWith("<")
@@ -294,6 +309,26 @@ object Checks {
         return f
     }
 
+    private val META_REFRESH = Regex("(?is)<meta[^>]+http-equiv=[\"']?refresh[^>]+content=[\"']?\\s*[0-9]+\\s*;\\s*url=['\"]?([^'\">\\s]+)")
+    private val JS_LOCATION = Regex("(?:top|window|self|document)\\.location(?:\\.href)?\\s*=\\s*[\"']([^\"']+)[\"']")
+
+    /** A redirect written into a small page (meta refresh or a script), as many admin pages do. */
+    internal fun jsRedirect(body: String): String? {
+        if (body.length > 4096) return null
+        return (META_REFRESH.find(body) ?: JS_LOCATION.find(body))?.groupValues?.get(1)
+    }
+
+    /** The path of a redirect when it stays on this host, port and scheme; null when it leaves. */
+    internal fun sameHostPath(loc: String, ip: String, port: Int, tls: Boolean): String? {
+        if (loc.isEmpty() || loc.startsWith("//")) return null
+        if (loc.startsWith("/")) return loc
+        val u = runCatching { java.net.URI(loc) }.getOrNull() ?: return null
+        if (u.scheme == null) return if (loc.startsWith("javascript:", true) || ':' in loc.substringBefore('/')) null else "/$loc"
+        if (u.scheme.lowercase() != (if (tls) "https" else "http") || u.host != ip) return null
+        if ((if (u.port == -1) (if (tls) 443 else 80) else u.port) != port) return null
+        return u.rawPath.orEmpty().ifEmpty { "/" } + (u.rawQuery?.let { "?$it" } ?: "")
+    }
+
     private fun defaultPage(body: String, title: String?): String? {
         val t = title.orEmpty()
         return when {
@@ -331,22 +366,30 @@ object Checks {
         return h
     }
 
+    /**
+     * Offers every dialect, and encryption. Nothing is ever encrypted here, but a Windows PC that requires encrypted file sharing
+     * refuses to tell its name to a client that does not offer it.
+     */
     fun smb2NegotiateRequest(): ByteArray {
         val rnd = SecureRandom()
         val dialects = listOf(0x0202, 0x0210, 0x0300, 0x0302, 0x0311)
         val body = ByteArrayOutputStream()
         body.write(le16(36)); body.write(le16(dialects.size)); body.write(le16(1)); body.write(le16(0))
-        body.write(le32(0)) // capabilities
+        body.write(le32(0x40)) // capabilities: encryption (3.0 and 3.0.2)
         body.write(ByteArray(16).also { rnd.nextBytes(it) }) // client guid
         val ctxOffset = 64 + 36 + dialects.size * 2
         val aligned = (ctxOffset + 7) / 8 * 8
-        body.write(le32(aligned)); body.write(le16(1)); body.write(le16(0))
+        body.write(le32(aligned)); body.write(le16(2)); body.write(le16(0))
         dialects.forEach { body.write(le16(it)) }
         body.write(ByteArray(aligned - ctxOffset))
         // SMB2_PREAUTH_INTEGRITY_CAPABILITIES: one hash (SHA-512), 32-byte salt
         body.write(le16(1)); body.write(le16(38)); body.write(le32(0))
         body.write(le16(1)); body.write(le16(32)); body.write(le16(1))
         body.write(ByteArray(32).also { rnd.nextBytes(it) })
+        body.write(ByteArray(2)) // the next context starts on a multiple of 8
+        // SMB2_ENCRYPTION_CAPABILITIES (3.1.1): AES-128-GCM, AES-128-CCM, AES-256-GCM, AES-256-CCM
+        body.write(le16(2)); body.write(le16(10)); body.write(le32(0))
+        body.write(le16(4)); listOf(2, 1, 4, 3).forEach { body.write(le16(it)) }
         return nb(smb2Header(0, 0) + body.toByteArray())
     }
 
@@ -539,7 +582,8 @@ object Checks {
         }
     }
 
-    fun smb(ip: String, port: Int = 445, timeoutMs: Int = 3000): Map<String, String> {
+    /** Dialect, signing, OS build and the computer's own names, from NEGOTIATE and the NTLM challenge. Nobody logs in. */
+    fun smbIdentity(ip: String, port: Int = 445, timeoutMs: Int = 3000): Map<String, String> {
         val f = LinkedHashMap<String, String>()
         runCatching {
             connect(ip, port, timeoutMs).use { s ->
@@ -553,6 +597,11 @@ object Checks {
                 }
             }
         }
+        return f
+    }
+
+    fun smb(ip: String, port: Int = 445, timeoutMs: Int = 3000): Map<String, String> {
+        val f = LinkedHashMap(smbIdentity(ip, port, timeoutMs))
         // SMBv1 (the WannaCry / EternalBlue surface). On SMB1-only hosts this is also where the OS comes from.
         runCatching {
             connect(ip, port, timeoutMs).use { s ->
@@ -596,14 +645,28 @@ object Checks {
 
     /** X.224 connection request with an RDP_NEG_REQ; returns (type, value): 2 = selected protocol, 3 = failure code. */
     fun rdpNegotiate(ip: String, port: Int, requested: Int, timeoutMs: Int = 2500): Pair<Int, Int>? = runCatching {
-        connect(ip, port, timeoutMs).use { s ->
-            val req = byteArrayOf(3, 0, 0, 19, 14, 0xE0.toByte(), 0, 0, 0, 0, 0, 1, 0, 8, 0) + le32(requested)
-            s.getOutputStream().apply { write(req); flush() }
-            val inp = DataInputStream(s.getInputStream())
-            val tpkt = ByteArray(4); inp.readFully(tpkt)
-            val len = ((tpkt[2].toInt() and 0xff) shl 8) or (tpkt[3].toInt() and 0xff)
-            val d = ByteArray((len - 4).coerceIn(0, 512)); inp.readFully(d)
-            parseRdp(d)
+        connect(ip, port, timeoutMs).use { rdpHello(it, requested) }
+    }.getOrNull()
+
+    private fun rdpHello(s: Socket, requested: Int): Pair<Int, Int>? {
+        val req = byteArrayOf(3, 0, 0, 19, 14, 0xE0.toByte(), 0, 0, 0, 0, 0, 1, 0, 8, 0) + le32(requested)
+        s.getOutputStream().apply { write(req); flush() }
+        val inp = DataInputStream(s.getInputStream())
+        val tpkt = ByteArray(4); inp.readFully(tpkt)
+        val len = ((tpkt[2].toInt() and 0xff) shl 8) or (tpkt[3].toInt() and 0xff)
+        val d = ByteArray((len - 4).coerceIn(0, 512)); inp.readFully(d)
+        return parseRdp(d)
+    }
+
+    /** Computer name from the certificate Windows makes for Remote Desktop. Ends after the TLS handshake, before any login. */
+    fun rdpName(ip: String, port: Int, timeoutMs: Int = 2500): String? = runCatching {
+        connect(ip, port, timeoutMs).use { raw ->
+            if (rdpHello(raw, 3)?.first != 2) return null
+            (trustAll.socketFactory.createSocket(raw, ip, port, true) as SSLSocket).use { s ->
+                s.soTimeout = timeoutMs
+                s.startHandshake()
+                (s.session.peerCertificates.first() as X509Certificate).let { certFacts(port, it, arrayOf(it))["tls.$port.subject"] }
+            }
         }
     }.getOrNull()
 
@@ -625,6 +688,7 @@ object Checks {
         }
         val legacy = rdpNegotiate(ip, port, 0, timeoutMs)
         f["rdp.$port.stdsec"] = (legacy != null && ((legacy.first == 2 && legacy.second == 0) || legacy.first == 0)).toString()
+        rdpName(ip, port, timeoutMs)?.let { f["rdp.$port.name"] = it }
         return f
     }
 

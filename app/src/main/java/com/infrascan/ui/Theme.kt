@@ -377,7 +377,7 @@ fun Act(text: String, dim: Boolean = false, icon: String? = null, onClick: () ->
     Row(Modifier.clip(C.small).clickable(onClick = onClick).padding(vertical = 6.dp, horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         val c = if (dim) C.Dim else C.Accent
         if (icon != null) { Glyph(icon, color = c, size = 14.dp); Spacer(Modifier.width(4.dp)) }
-        Text(text, color = c, fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+        Text(text, color = c, fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp, maxLines = 1, softWrap = false)
     }
 }
 

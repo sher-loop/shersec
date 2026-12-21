@@ -45,6 +45,8 @@ import com.infrascan.net.PortProfile
 import com.infrascan.net.PortStats
 import com.infrascan.net.Ports
 import com.infrascan.net.Severity
+import com.infrascan.net.forHost
+import com.infrascan.net.knows
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -58,8 +60,9 @@ fun DeviceScreen(h: Host, s: UiState, vm: AppViewModel, onTool: (ToolKind, Strin
     var showFacts by remember { mutableStateOf(false) }
     val hasSsh = h.openPorts.any { it.banner?.startsWith("SSH-") == true }
     val ps = s.portScan?.takeIf { it.ip == h.ip }
-    val known = h.key in s.known
-    val name = h.title(s.labels[h.key])
+    val known = s.known.knows(h)
+    val label = s.labels.forHost(h)
+    val name = h.title(label)
 
     LazyColumn(
         Modifier.fillMaxSize().background(C.Bg),
@@ -83,15 +86,15 @@ fun DeviceScreen(h: Host, s: UiState, vm: AppViewModel, onTool: (ToolKind, Strin
                 }
                 Spacer(Modifier.width(14.dp))
                 Column(Modifier.weight(1f)) {
-                    Text(name ?: h.vendor ?: "Unknown device", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = if (name != null) C.White else C.Mid,
+                    Text(h.nameOrKind(label), fontSize = 19.sp, fontWeight = FontWeight.Bold, color = if (name != null) C.White else C.Mid,
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                     Text(h.ip, color = C.Mid, fontSize = 14.sp, fontFamily = Mono)
-                    Text(h.type.label + (h.vendor?.takeIf { name != null }?.let { " · $it" } ?: ""), color = C.Dim, fontSize = 11.sp,
+                    Text(listOfNotNull(h.type.label, h.vendor).joinToString(" · "), color = C.Dim, fontSize = 11.sp,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.padding(top = 5.dp)) {
                         if (h.isGateway) Tag("GATEWAY")
                         if (h.isSelf) Tag("THIS DEVICE")
-                        Tag(if (known) "KNOWN" else "UNVERIFIED", inverted = known, dim = !known)
+                        Tag(if (known) "TRUSTED" else "UNTRUSTED", inverted = known, dim = !known)
                         h.worstSeverity?.let { SevTag(it) }
                     }
                 }
@@ -120,7 +123,7 @@ fun DeviceScreen(h: Host, s: UiState, vm: AppViewModel, onTool: (ToolKind, Strin
                     if (hasSsh && !h.isSelf) {
                         CyberButton(if (s.credAudit == h.ip) "Auditing…" else "SSH audit", enabled = s.credAudit == null, icon = Glyphs.LOCK) { vm.credentialedAudit(h.ip) }
                     }
-                    h.mac?.let { m -> CyberButton("Wake", icon = Glyphs.POWER) { onTool(ToolKind.WOL, m) } }
+                    if (!h.isSelf) CyberButton("Wake", icon = Glyphs.POWER) { onTool(ToolKind.WOL, h.mac ?: h.ip) }
                     h.openPorts.firstOrNull { ServiceUi.isTlsPort(it.port, it.banner) }?.let { p ->
                         CyberButton("TLS cert", icon = Glyphs.LOCK) { onTool(ToolKind.TLS, "${h.ip}:${p.port}") }
                     }
@@ -247,7 +250,7 @@ fun DeviceScreen(h: Host, s: UiState, vm: AppViewModel, onTool: (ToolKind, Strin
     }
 
     if (rename) {
-        var text by remember { mutableStateOf(s.labels[h.key] ?: h.hostname ?: "") }
+        var text by remember { mutableStateOf(name ?: "") }
         AlertDialog(
             onDismissRequest = { rename = false },
             containerColor = C.Panel,

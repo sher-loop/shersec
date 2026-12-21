@@ -60,8 +60,7 @@ object Tools {
         val srv = server?.takeIf { it.isNotBlank() } ?: "1.1.1.1"
         emit("Server: $srv")
         if (Subnet.isValidIp(q)) {
-            val rev = q.split('.').reversed().joinToString(".") + ".in-addr.arpa"
-            query(rev, 12, srv).forEach { emit("PTR    $it") }
+            query(Dns.reverseName(q), 12, srv).forEach { emit("PTR    $it") }
             return@flow
         }
         for ((label, type) in TYPES) {
@@ -73,7 +72,7 @@ object Tools {
 
     private fun query(name: String, type: Int, server: String): List<String> = runCatching {
         val id = (Math.random() * 65535).toInt()
-        val pkt = Dns.query(name to type, id = id).also { it[2] = 0x01 } // recursion desired
+        val pkt = Dns.query(name to type, id = id, recursion = true)
         DatagramSocket().use { s ->
             s.soTimeout = 2500
             s.send(DatagramPacket(pkt, pkt.size, InetAddress.getByName(server), 53))
@@ -103,20 +102,6 @@ object Tools {
             s.getInputStream().bufferedReader().readText()
         }
     }.getOrElse { "whois error: ${it.message}" }
-
-    /** Magic packet: 6 x 0xFF then the MAC 16 times, to UDP/9 broadcast. */
-    fun wakeOnLan(mac: String, broadcast: String): String = runCatching {
-        val norm = Oui.normalize(mac) ?: return "Invalid MAC address"
-        val macBytes = norm.split(':').map { it.toInt(16).toByte() }.toByteArray()
-        val pkt = ByteArray(6) { 0xff.toByte() } + (1..16).flatMap { macBytes.toList() }
-        DatagramSocket().use { s ->
-            s.broadcast = true
-            listOf(broadcast, "255.255.255.255").distinct().forEach { b ->
-                s.send(DatagramPacket(pkt, pkt.size, InetAddress.getByName(b), 9))
-            }
-        }
-        "Magic packet sent to $norm via $broadcast"
-    }.getOrElse { "Failed: ${it.message}" }
 
     fun broadcastOf(ip: String, prefix: Int): String =
         Subnet.fromInt(Subnet.toInt(ip) or Subnet.mask(prefix).inv())

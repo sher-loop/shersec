@@ -173,14 +173,22 @@ object NetTools {
 
     // ---------------- names ----------------
 
-    fun names(ip: String): Flow<String> = flow {
+    /** Asks one device, and the DNS servers of [net], for its name over every protocol the scan uses. */
+    fun names(ip: String, net: NetworkSnapshot?): Flow<String> = flow {
         if (!Subnet.isValidIp(ip)) { emit("usage: <ip>   e.g. 192.168.1.20"); return@flow }
         emit("Looking up names for $ip …")
-        emit("dns ptr   ${NameResolvers.reverseDns(ip) ?: "—"}")
+        val r = NameResolvers.reverseNames(listOf(ip), net?.let { NameResolvers.lanDnsServers(it) }.orEmpty(), net?.localIp)
+        val own = r.byHost[ip]
+        emit("mdns      ${own?.takeIf { it.source == "mDNS" }?.name ?: "—"}")
+        emit("llmnr     ${own?.takeIf { it.source == "LLMNR" }?.name ?: "—"}")
         val nb = NameResolvers.netbiosSweep(listOf(ip), 1500)[ip]
-        emit("netbios   ${nb?.name ?: "—"}${nb?.info?.get("group")?.let { "  (workgroup $it)" } ?: ""}")
+        emit("netbios   ${nb?.name ?: "—"}${nb?.info?.get("Workgroup")?.let { "  (workgroup $it)" } ?: ""}")
         nb?.mac?.let { emit("nb mac    $it  ${Oui.vendor(it) ?: ""}") }
-        emit("mdns      ${NameResolvers.mdnsReverse(ip, 1200) ?: "—"}")
+        val smb = Checks.smbIdentity(ip, timeoutMs = 2000)
+        emit("smb       ${smb["smb.dnsName"] ?: smb["smb.netbios"] ?: "—"}")
+        emit("router    ${r.byDns[ip]?.name ?: "—"}")
+        emit("dns       ${NameResolvers.reverseDns(ip) ?: "—"}")
+        emit("snmp      ${NameResolvers.snmpSweep(listOf(ip))[ip]?.name ?: "—"}")
     }.flowOn(Dispatchers.IO)
 
     // ---------------- subnet calculator ----------------
@@ -233,10 +241,18 @@ object NetTools {
 
     // ---------------- MAC vendor ----------------
 
+    /** The hex digits of a MAC or of its first bytes (the maker's OUI), or null. */
+    private fun macDigits(arg: String): String? {
+        Oui.find(arg)?.let { return it.replace(":", "") }
+        val hex = arg.filter { it !in ":-. " }.uppercase()
+        return hex.takeIf { it.length in 6..12 && it.length % 2 == 0 && it.all { c -> c in "0123456789ABCDEF" } && !Subnet.isValidIp(arg.trim()) }
+    }
+
+    fun isMac(arg: String) = macDigits(arg) != null
+
     fun mac(arg: String): List<String> {
-        val hex = arg.filter { it.isLetterOrDigit() }.uppercase()
-        if (hex.length < 6 || hex.any { it !in "0123456789ABCDEF" }) return listOf("usage: <mac> or <oui>   e.g. 3C:5A:B4:12:34:56")
-        val pretty = hex.take(12).chunked(2).joinToString(":")
+        val hex = macDigits(arg) ?: return listOf("usage: <mac> or <oui>   e.g. 3C:5A:B4:12:34:56")
+        val pretty = hex.chunked(2).joinToString(":")
         val first = hex.take(2).toInt(16)
         return listOfNotNull(
             "mac        $pretty",

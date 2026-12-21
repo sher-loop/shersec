@@ -1,5 +1,7 @@
 package com.infrascan.web
 
+import com.infrascan.net.Subnet
+import com.infrascan.net.Targets
 import com.infrascan.data.DeviceList
 import com.infrascan.data.ExportFormat
 import com.infrascan.data.Fmt
@@ -14,6 +16,8 @@ import com.infrascan.net.Host
 import com.infrascan.net.NetworkSnapshot
 import com.infrascan.net.ScanRecord
 import com.infrascan.net.Severity
+import com.infrascan.net.forHost
+import com.infrascan.net.knows
 import com.infrascan.vuln.FindingFilter
 import com.infrascan.vuln.FindingGroup
 import com.infrascan.vuln.Groups
@@ -33,11 +37,11 @@ interface WebBackend {
     fun records(): List<ScanRecord>
     /** One saved scan, rated with the current rules. */
     fun record(id: Long): ScanRecord?
-    fun labels(): Map<String, String>
+    fun labels(net: NetworkSnapshot?): Map<String, String>
     fun known(networkKey: String): Set<String>
     fun palette(): Palette
-    /** Returns why the scan could not start, or null. */
-    fun startScan(templateId: String): String?
+    /** Returns why the scan could not start, or null. [range] null = the network the phone is on. */
+    fun startScan(templateId: String, range: String?): String?
     fun stopScan()
     fun export(r: ScanRecord, f: ExportFormat): ByteArray
 }
@@ -68,7 +72,7 @@ object WebJson {
                 "check" to Glyphs.CHECK, "warn" to Glyphs.WARN, "lock" to Glyphs.LOCK, "wifi" to Glyphs.WIFI,
                 "target" to Glyphs.TARGET, "doc" to Glyphs.DOC, "down" to Glyphs.CHEVRON_DOWN, "right" to Glyphs.CHEVRON_RIGHT,
                 "back" to Glyphs.BACK, "menu" to Glyphs.MENU, "dashboard" to Glyphs.GRID, "devices" to Glyphs.COMPUTER,
-                "logout" to Glyphs.POWER, "compare" to Glyphs.COMPARE,
+                "logout" to Glyphs.POWER, "compare" to Glyphs.COMPARE, "gear" to Glyphs.GEAR, "subnet" to Glyphs.SUBNET,
             ).forEach { (k, v) -> put(k, v) }
         })
     }
@@ -78,7 +82,8 @@ object WebJson {
             put("ssid", it.ssid ?: JSONObject.NULL); put("cidr", it.cidr ?: JSONObject.NULL); put("ip", it.localIp ?: JSONObject.NULL)
             put("gateway", it.gateway ?: JSONObject.NULL); put("mode", it.mode ?: JSONObject.NULL); put("security", it.security ?: JSONObject.NULL)
             put("rssi", it.rssi ?: JSONObject.NULL); put("band", it.band ?: JSONObject.NULL); put("wifi", it.isWifi)
-            put("label", it.mode?.let { m -> "$m · this phone" } ?: it.ssid ?: it.cidr ?: "Network")
+            put("label", it.label)
+            it.localIp?.let { ip -> put("scanned", Subnet.scanned(ip, it.prefix)); put("scannedCount", Subnet.hosts(ip, it.prefix).size) }
         }
     }
 
@@ -88,6 +93,7 @@ object WebJson {
         put("templateName", l.templateId?.let { Templates.byId(it).name } ?: JSONObject.NULL)
         put("startedAt", l.id); put("finishedAt", l.finishedAt ?: JSONObject.NULL)
         put("hosts", l.hosts.size); put("source", l.source); put("saved", l.saved)
+        put("range", l.range ?: JSONObject.NULL)
     }
 
     private fun counts(hosts: Collection<Host>): JSONObject {
@@ -97,8 +103,9 @@ object WebJson {
 
     fun summary(r: ScanRecord): JSONObject = JSONObject().apply {
         put("id", r.id); put("startedAt", r.startedAt); put("finishedAt", r.finishedAt ?: JSONObject.NULL); put("durationMs", r.durationMs)
-        put("network", r.network.mode?.let { "$it · this phone" } ?: r.network.ssid ?: r.network.cidr ?: "Network")
+        put("network", r.network.label)
         put("cidr", r.network.cidr ?: JSONObject.NULL)
+        put("range", r.range ?: JSONObject.NULL)
         put("policy", r.policy ?: Templates.DISCOVERY.id)
         put("policyName", Templates.byId(r.policy ?: Templates.DISCOVERY.id).name)
         put("hosts", r.hosts.size); put("ports", r.hosts.sumOf { it.openPorts.size })
@@ -111,13 +118,15 @@ object WebJson {
 
     fun host(h: Host, labels: Map<String, String>, known: Set<String>): JSONObject = JSONObject().apply {
         put("ip", h.ip); put("key", h.key)
-        put("title", h.title(labels[h.key]) ?: JSONObject.NULL)
-        put("label", labels[h.key] ?: JSONObject.NULL)
+        val label = labels.forHost(h)
+        // title: what the device is called, null when it has no name; name: the title, or what it looks like.
+        put("title", h.title(label) ?: JSONObject.NULL); put("name", h.nameOrKind(label))
+        put("label", label ?: JSONObject.NULL)
         put("hostname", h.hostname ?: JSONObject.NULL); put("nameSource", h.nameSource ?: JSONObject.NULL)
         put("mac", h.mac ?: JSONObject.NULL); put("vendor", h.vendor ?: JSONObject.NULL)
         put("os", h.os ?: JSONObject.NULL); put("osSource", h.osSource ?: JSONObject.NULL)
         put("type", h.type.name); put("group", h.type.group.name); put("typeLabel", h.type.label)
-        put("gateway", h.isGateway); put("self", h.isSelf); put("known", h.key in known)
+        put("gateway", h.isGateway); put("self", h.isSelf); put("known", known.knows(h))
         put("latencyMs", h.latencyMs ?: JSONObject.NULL)
         put("worst", h.worstSeverity?.name ?: JSONObject.NULL)
         put("score", Groups.hostScore(h))
@@ -141,7 +150,7 @@ object WebJson {
         put("confirmed", g.confirmed); put("suppressed", g.suppressed); put("hostCount", g.hostCount)
         put("items", JSONArray().apply {
             g.items.forEach { (h, f) ->
-                put(JSONObject().put("ip", h.ip).put("name", h.title(labels[h.key]) ?: h.vendor ?: h.ip).put("type", h.type.name)
+                put(JSONObject().put("ip", h.ip).put("name", h.nameOrKind(labels.forHost(h))).put("type", h.type.name)
                     .put("port", f.port ?: JSONObject.NULL).put("evidence", f.evidence ?: JSONObject.NULL)
                     .put("title", f.title).put("suppressed", f.suppressed ?: JSONObject.NULL))
             }
@@ -155,6 +164,7 @@ object WebJson {
             put("evaluatedAt", r.evaluatedAt ?: JSONObject.NULL)
             put("hostList", JSONArray().apply { r.hosts.sortedBy { it.ipSortKey }.forEach { put(host(it, labels, known)) } })
             put("issues", JSONArray().apply { Groups.byPlugin(r.hosts, ALL).forEach { put(issue(it, labels)) } })
+            r.wifi?.let { put("wifi", it.toJson()) }
             diff?.let { d ->
                 put("diff", JSONObject().apply {
                     put("added", JSONArray(d.added.map { it.ip })); put("removed", JSONArray(d.removed.map { it.ip }))
@@ -226,6 +236,7 @@ class WebApi(
             p == "/api/scans" && get -> HttpResponse.json(JSONArray(backend.records().map { WebJson.summary(it) }))
             p == "/api/scan" && r.method == "POST" -> startScan(r)
             p == "/api/scan/stop" && r.method == "POST" -> { backend.stopScan(); ok() }
+            p == "/api/range" && get -> HttpResponse.json(rangeCheck(r.query["q"].orEmpty()))
             parts.size == 2 && parts[0] == "scans" && get -> detail(parts[1])
             parts.size == 3 && parts[0] == "scans" && parts[2] == "export" && get -> export(parts[1], r)
             parts.size == 3 && parts[0] == "scans" && parts[2] == "devices" && get -> devices(parts[1], r)
@@ -278,7 +289,7 @@ class WebApi(
         val (rec, isLive) = resolve(id) ?: return HttpResponse.error(404, "Scan not found")
         val live = backend.live()
         val diff = if (live.id == rec.id) live.diff else null
-        return HttpResponse.json(WebJson.detail(rec, backend.labels(), backend.known(rec.network.networkKey), isLive, diff))
+        return HttpResponse.json(WebJson.detail(rec, backend.labels(rec.network), backend.known(rec.network.networkKey), isLive, diff))
     }
 
     private fun export(id: String, r: HttpRequest): HttpResponse {
@@ -299,17 +310,28 @@ class WebApi(
         val (rec, _) = resolve(id) ?: return HttpResponse.error(404, "Scan not found")
         val fmt = runCatching { ListFormat.valueOf((r.query["format"] ?: "csv").uppercase()) }.getOrNull()
             ?: return HttpResponse.error(400, "format must be csv, txt or json")
-        val bytes = DeviceList.render(rec, fmt, backend.labels(), backend.known(rec.network.networkKey))
+        val bytes = DeviceList.render(rec, fmt, backend.labels(rec.network), backend.known(rec.network.networkKey))
         return HttpResponse(200, fmt.mime + "; charset=utf-8", bytes)
             .header("Content-Disposition", "attachment; filename=\"${DeviceList.fileName(rec, fmt)}\"")
             .header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
     }
 
     private fun startScan(r: HttpRequest): HttpResponse {
-        val id = runCatching { JSONObject(r.bodyText()).optString("template") }.getOrDefault("")
+        val body = runCatching { JSONObject(r.bodyText()) }.getOrNull() ?: JSONObject()
+        val id = body.opt("template") as? String ?: ""
         if (Templates.ALL_TEMPLATES.none { it.id == id }) return HttpResponse.error(400, "Unknown scan policy")
-        val err = backend.startScan(id) ?: return ok()
+        val raw = body.opt("range")
+        if (raw != null && raw != JSONObject.NULL && raw !is String) return HttpResponse.error(400, "range must be text")
+        val range = (raw as? String)?.trim()?.ifEmpty { null }
+        if (range != null) (Targets.parse(range, backend.network()) as? Targets.Parsed.Bad)?.let { return HttpResponse.error(400, it.why) }
+        val err = backend.startScan(id, range?.let { Targets.tidy(it) }) ?: return ok()
         return HttpResponse.error(409, err)
+    }
+
+    /** What a typed range covers, checked by the same rules as a scan. */
+    private fun rangeCheck(q: String): JSONObject = when (val p = Targets.parse(q.take(Targets.MAX_TEXT + 1), backend.network())) {
+        is Targets.Parsed.Ok -> JSONObject().put("ok", true).put("text", p.range.text).put("count", p.range.size).put("span", p.range.span).put("plain", p.range.plain)
+        is Targets.Parsed.Bad -> JSONObject().put("ok", false).put("error", p.why)
     }
 
     companion object {

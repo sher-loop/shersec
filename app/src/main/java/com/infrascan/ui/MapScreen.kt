@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.sp
 import com.infrascan.data.Glyphs
 import com.infrascan.net.Host
 import com.infrascan.net.Severity
+import com.infrascan.net.forHost
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.min
@@ -167,7 +168,7 @@ fun MapScreen(s: UiState, vm: AppViewModel) {
 
                     // name on top, IP under it
                     val maxW = (nodeR * 5.4f).toInt()
-                    val name = (s.labels[h.key] ?: h.hostname ?: h.vendor?.substringBefore(' ') ?: h.type.label)
+                    val name = h.nameOrKind(s.labels.forHost(h))
                     val n1 = measurer.measure(name, nameStyle, overflow = TextOverflow.Ellipsis, maxLines = 1, constraints = Constraints(maxWidth = maxW))
                     val n2 = measurer.measure(h.ip, ipStyle, maxLines = 1, constraints = Constraints(maxWidth = maxW))
                     val top = p.y + r + 5f
@@ -182,7 +183,7 @@ fun MapScreen(s: UiState, vm: AppViewModel) {
             SectionLabel("TOPOLOGY")
             val shown = others.size + if (gw != null) 1 else 0
             Text(
-                (if (s.typeFilter == null) "${s.hosts.size} devices" else "$shown of ${s.hosts.size} devices") + " · ${s.network?.cidr ?: "no network"}",
+                (if (s.typeFilter == null) "${s.hosts.size} devices" else "$shown of ${s.hosts.size} devices") + " · ${s.scanRange ?: s.network?.cidr ?: "no network"}",
                 color = C.White, fontSize = 13.sp,
             )
             if (s.scanning) Text(s.phase, color = C.Accent, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)

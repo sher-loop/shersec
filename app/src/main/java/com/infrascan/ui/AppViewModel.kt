@@ -4,11 +4,14 @@ import android.app.Application
 import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.infrascan.net.Targets
 import com.infrascan.data.CredentialEntry
 import com.infrascan.data.CredentialStore
 import com.infrascan.data.ExportFormat
 import com.infrascan.data.Glyphs
 import com.infrascan.data.ListFormat
+import com.infrascan.data.LogFilter
+import com.infrascan.data.MacFinder
 import com.infrascan.data.Palettes
 import com.infrascan.data.Report
 import com.infrascan.data.ReportOptions
@@ -16,9 +19,12 @@ import com.infrascan.data.ScanDiff
 import com.infrascan.data.ScheduleConfig
 import com.infrascan.data.Store
 import com.infrascan.net.DeviceType
+import com.infrascan.net.Discovery
 import com.infrascan.net.DiscoveryDepth
 import com.infrascan.net.Finding
 import com.infrascan.net.Host
+import com.infrascan.net.Verify
+import com.infrascan.net.NameResolvers
 import com.infrascan.net.NetInfo
 import com.infrascan.net.NetTools
 import com.infrascan.net.NetworkSnapshot
@@ -28,11 +34,16 @@ import com.infrascan.net.PortScanner
 import com.infrascan.net.Ports
 import com.infrascan.net.ScanEngine
 import com.infrascan.net.ScanRecord
+import com.infrascan.net.WifiAudit
 import com.infrascan.net.Severity
 import com.infrascan.net.Subnet
 import com.infrascan.net.Tools
 import com.infrascan.net.TopPorts
+import com.infrascan.net.Wake
+import com.infrascan.net.forHost
+import com.infrascan.net.knows
 import com.infrascan.vuln.AdvancedConfig
+import com.infrascan.vuln.Family
 import com.infrascan.vuln.FindingFilter
 import com.infrascan.vuln.Groups
 import com.infrascan.vuln.RuleAction
@@ -63,7 +74,7 @@ enum class Tab(val label: String, val title: String, val icon: String) {
     VULNS("VULNS", "Vulnerabilities", Glyphs.SHIELD),
     TOOLS("TOOLS", "Tools", Glyphs.TERMINAL),
     HISTORY("LOG", "Scan log", Glyphs.CLOCK),
-    SETTINGS("SETTINGS", "Settings", Glyphs.SLIDERS),
+    SETTINGS("SETTINGS", "Settings", Glyphs.GEAR),
     WEB("WEB", "Web panel", Glyphs.GLOBE);
 
     companion object {
@@ -85,11 +96,11 @@ enum class ToolKind(val label: String, val title: String, val hint: String, val 
     BANNER("BANNER", "Banner grab", "IP:port", Glyphs.FLAG, ToolTarget.HOST_PORT, "What a service says when you connect to it"),
     HTTP("HTTP", "HTTP headers", "IP[:port][/path] or URL", Glyphs.BROWSER, ToolTarget.HOST_PORT, "Headers, security-header grade and cookie flags"),
     TLS("TLS", "TLS certificate", "host[:port]", Glyphs.LOCK, ToolTarget.HOST_PORT, "Certificate, expiry, names, fingerprint, old TLS versions"),
-    NAMES("NAMES", "Name lookup", "IP", Glyphs.TAG, ToolTarget.HOST, "Reverse DNS, NetBIOS and mDNS names of a device"),
+    NAMES("NAMES", "Name lookup", "IP", Glyphs.TAG, ToolTarget.HOST, "Every name a device and the router give for an IP"),
     DNS("DNS", "DNS lookup", "domain or IP", Glyphs.GLOBE, ToolTarget.NAME, "DNS records of a domain, or the PTR of an IP"),
     WHOIS("WHOIS", "Whois", "domain or IP", Glyphs.DOC, ToolTarget.NAME, "Who registered a domain or owns an IP block"),
-    WOL("WAKE", "Wake-on-LAN", "MAC address", Glyphs.POWER, ToolTarget.MAC, "Send a magic packet to wake a sleeping computer"),
-    MAC("MAC", "MAC vendor", "MAC address or OUI", Glyphs.CARD, ToolTarget.MAC, "Manufacturer and address type of a MAC"),
+    WOL("WAKE", "Wake-on-LAN", "MAC, IP or device name", Glyphs.POWER, ToolTarget.MAC, "Send a magic packet to wake a sleeping computer"),
+    MAC("MAC", "MAC vendor", "MAC, OUI, IP or device name", Glyphs.CARD, ToolTarget.MAC, "Manufacturer and address type of a MAC"),
     SUBNET("SUBNET", "Subnet calc", "IP/prefix e.g. 192.168.1.37/26", Glyphs.SUBNET, ToolTarget.NONE, "Network, mask, broadcast and host range"),
 }
 
@@ -118,6 +129,7 @@ data class CompareResult(
     val diff: ScanDiff?,
     val newFindings: List<Pair<Host, Finding>>,
     val fixed: List<Pair<Host, Finding>>,
+    val labels: Map<String, String> = emptyMap(),
 )
 
 data class ToolRun(val kind: ToolKind, val arg: String, val at: Long)
@@ -135,12 +147,15 @@ data class UiState(
     /** "web" when the scan on screen was started from the web panel. */
     val scanSource: String? = null,
     val viewingHistory: ScanRecord? = null,
+    /** The Wi-Fi heard during the scan on screen. */
+    val wifi: WifiAudit? = null,
     val diff: ScanDiff? = null,
     val known: Set<String> = emptySet(),
     val labels: Map<String, String> = emptyMap(),
     val selectedIp: String? = null,
     val portScan: PortScanState? = null,
     val history: List<ScanRecord> = emptyList(),
+    val logFilter: LogFilter = LogFilter(),
     val query: String = "",
     val typeFilter: DeviceType? = null,
     val sort: HostSort = HostSort.IP,
@@ -159,6 +174,9 @@ data class UiState(
     // ---- tools ----
     val toolKind: ToolKind = ToolKind.PING,
     val toolInput: String = "",
+    /** The device whose MAC nobody knows, while the MAC field is shown; [toolMac] is what is typed in there. */
+    val toolMacFor: String? = null,
+    val toolMac: String = "",
     val toolLines: List<String> = emptyList(),
     val toolRunning: Boolean = false,
     val toolRecent: List<ToolRun> = emptyList(),
@@ -167,6 +185,13 @@ data class UiState(
     val advanced: AdvancedConfig = AdvancedConfig(),
     /** Template of the scan on screen. */
     val policy: String? = null,
+    /** Range of the scan on screen; null = the whole network. */
+    val scanRange: String? = null,
+    /** Network the phone is on now (the screen may show a saved scan of another one). */
+    val here: NetworkSnapshot? = null,
+    /** Range the next scan covers on [here]; null = the whole network. */
+    val range: String? = null,
+    val recentRanges: List<String> = emptyList(),
     val vulnFilter: FindingFilter = FindingFilter(),
     val vulnView: VulnView = VulnView.ISSUES,
     val detail: DetailRef? = null,
@@ -184,6 +209,9 @@ data class UiState(
     val credAudit: String? = null,
     val scheduleStatus: String? = null,
     val compare: CompareResult? = null,
+    /** Live re-check of a finding on a device, keyed "pluginId@hostKey": which are running, and the latest results. */
+    val verifying: Set<String> = emptySet(),
+    val verifyResults: Map<String, Verify.Result> = emptyMap(),
 ) {
     val hostList: List<Host> get() = hosts.values.sortedBy { it.ipSortKey }
     val selected: Host? get() = selectedIp?.let { hosts[it] }
@@ -200,13 +228,13 @@ data class UiState(
         get() {
             val q = query.trim().lowercase()
             val list = hosts.values.filter { h ->
-                matchesType(h) && (q.isEmpty() || listOfNotNull(h.ip, h.mac, h.vendor, h.hostname, labels[h.key], h.type.label, h.os)
+                matchesType(h) && (q.isEmpty() || listOfNotNull(h.ip, h.mac, h.vendor, h.hostname, h.nameOrKind(labels.forHost(h)), h.type.label, h.os)
                     .any { q in it.lowercase() } || h.openPorts.any { it.port.toString() == q || q in it.service })
             }
             return when (sort) {
                 HostSort.IP -> list.sortedBy { it.ipSortKey }
-                HostSort.NAME -> list.sortedWith(compareBy<Host> { it.title(labels[it.key]) == null }
-                    .thenBy { it.title(labels[it.key])?.lowercase() ?: it.vendor?.lowercase() ?: "~" }.thenBy { it.ipSortKey })
+                HostSort.NAME -> list.sortedWith(compareBy<Host> { it.title(labels.forHost(it)) == null }
+                    .thenBy { it.nameOrKind(labels.forHost(it)).lowercase() }.thenBy { it.ipSortKey })
                 HostSort.RISK -> list.sortedWith(compareByDescending<Host> { Groups.hostScore(it) }.thenByDescending { it.riskRank }
                     .thenByDescending { it.openPorts.size }.thenBy { it.ipSortKey })
                 HostSort.TYPE -> list.sortedWith(compareBy<Host> { it.type.group.ordinal }.thenBy { it.ipSortKey })
@@ -222,7 +250,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val state = MutableStateFlow(
         UiState(
             monitor = store.monitorEnabled, portTimeout = store.portTimeoutMs,
-            acceptedTerms = store.acceptedTerms, labels = store.labels(),
+            acceptedTerms = store.acceptedTerms,
             templateId = store.templateId, advanced = store.advanced,
             autoUpdate = store.autoUpdateRules, notifyFinish = store.notifyOnFinish,
             schedule = store.schedule, report = store.reportOptions, scheduleStatus = store.lastScheduleStatus,
@@ -319,7 +347,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun refreshNetwork() {
         viewModelScope.launch(Dispatchers.IO) {
             val n = NetInfo.snapshot(ctx)
-            state.update { if (it.viewingHistory != null || it.scanning) it else it.copy(network = n, known = store.known(n.networkKey)) }
+            val range = store.range(n)
+            val recent = store.recentRanges
+            state.update { s ->
+                val base = s.copy(here = n, range = range, recentRanges = recent)
+                if (s.viewingHistory != null || s.scanning) base else base.copy(network = n, known = store.known(n.networkKey), labels = store.labels(n))
+            }
         }
     }
 
@@ -332,7 +365,43 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** A deep scan of one device on a discovery-only scan still gets the full checks. */
     private fun deviceTemplate() = currentTemplate().let { if (it.id == Templates.DISCOVERY.id) Templates.BASIC else it }
 
+    // ---------------- verify a finding (non-intrusive proof) ----------------
+    fun verifyKey(pluginId: String, host: Host) = "$pluginId@${host.key}"
+
+    /** Re-runs one finding's own safe check live against [host] and shows whether the evidence still holds. */
+    fun verifyFinding(host: Host, finding: Finding) {
+        val key = verifyKey(finding.pluginId.ifEmpty { finding.title }, host)
+        if (key in state.value.verifying) return
+        if (finding.family == Family.LOCAL.name && state.value.credentials.none { CredentialStore.scopeMatches(it.scope, host.ip) }) {
+            state.update { it.copy(verifyResults = it.verifyResults + (key to Verify.Result(Verify.Status.NEEDS_CREDS,
+                "This is an SSH credentialed check. Add SSH credentials for ${host.ip} in Settings, then re-check.", finding.evidence))) }
+            return
+        }
+        state.update { it.copy(verifying = it.verifying + key) }
+        viewModelScope.launch {
+            val r = runCatching { Verify.finding(host, finding, deviceTemplate(), creds) }
+                .getOrElse { Verify.Result(Verify.Status.NOT_CONFIRMED, "Could not re-check: ${it.message ?: "network error"}") }
+            state.update { it.copy(verifying = it.verifying - key, verifyResults = it.verifyResults + (key to r)) }
+        }
+    }
+
+    /** Opens a web service in the browser. */
+    fun openUrl(url: String) = runCatching {
+        ctx.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
+            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+    }.onFailure { toast("No app to open $url") }
+
     fun setTemplate(id: String) { store.templateId = id; state.update { it.copy(templateId = id) } }
+
+    /** Sets what the next scan on this network covers: a range, or null for the whole network. Returns why it is refused, or null. */
+    fun setRange(text: String?): String? {
+        val n = state.value.here ?: return "Not connected to a network"
+        val clean = text?.let { Targets.tidy(it) }?.ifEmpty { null }
+        if (clean != null) (Targets.parse(clean, n) as? Targets.Parsed.Bad)?.let { return it.why }
+        store.setRange(n, clean)
+        state.update { it.copy(range = clean, recentRanges = store.recentRanges) }
+        return null
+    }
 
     fun setAdvanced(a: AdvancedConfig) { store.advanced = a; state.update { it.copy(advanced = a) } }
 
@@ -341,7 +410,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // ---------------- discovery (runs in ScanHub, shared with the web panel) ----------------
     fun startScan() {
         if (ScanHub.running) return
-        viewModelScope.launch { ScanHub.start(ctx, state.value.templateId, "app")?.let { toast(it) } }
+        viewModelScope.launch {
+            // The range belongs to the network the phone is on now, which may have changed since the screen was drawn.
+            val range = withContext(Dispatchers.IO) { store.range(NetInfo.snapshot(ctx)) }
+            ScanHub.start(ctx, state.value.templateId, "app", range)?.let { toast(it) }
+        }
     }
 
     fun stopScan() = ScanHub.stop()
@@ -361,10 +434,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         phase = if (follow || live.running) live.phase else s.phase)
                     if (!follow) base
                     else base.copy(
-                        network = live.network ?: s.network, hosts = live.hosts, policy = live.templateId,
+                        network = live.network ?: s.network, hosts = live.hosts, policy = live.templateId, scanRange = live.range, wifi = live.wifi,
                         lastScanAt = live.id, finishedAt = live.finishedAt, diff = live.diff, scanSource = live.source,
                         viewingHistory = null,
                         known = if (takeOver) live.network?.let { store.known(it.networkKey) } ?: s.known else s.known,
+                        labels = if (takeOver) live.network?.let { store.labels(it) } ?: s.labels else s.labels,
                         detail = if (takeOver) null else s.detail,
                         selectedIp = if (takeOver && live.running) null else s.selectedIp,
                     )
@@ -438,7 +512,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         withContext(Dispatchers.IO) {
             val old = store.get(id)
             store.save(ScanRecord(id, id, old?.durationMs ?: 0, old?.network ?: net, s.hostList,
-                policy = s.policy ?: old?.policy, rulesVersion = Vuln.revision, evaluatedAt = System.currentTimeMillis()))
+                policy = s.policy ?: old?.policy, rulesVersion = Vuln.revision, evaluatedAt = System.currentTimeMillis(),
+                range = old?.range ?: s.scanRange, wifi = s.wifi ?: old?.wifi))
         }
         loadHistory()
     }
@@ -456,7 +531,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // ---------------- known devices / labels ----------------
     fun toggleKnown(h: Host) {
         val net = state.value.network ?: return
-        val k = state.value.known.let { if (h.key in it) it - h.key else it + h.key }
+        val k = state.value.known.let { if (it.knows(h)) it - h.key - h.ip else it + h.key }
         store.setKnown(net.networkKey, k)
         state.update { it.copy(known = k) }
     }
@@ -465,12 +540,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val net = state.value.network ?: return
         val k = state.value.known + state.value.hosts.values.map { it.key }
         store.setKnown(net.networkKey, k)
-        state.update { it.copy(known = k, toast = "${k.size} devices marked as known") }
+        state.update { it.copy(known = k, toast = "${k.size} devices trusted") }
     }
 
     fun setLabel(h: Host, label: String) {
-        store.setLabel(h.key, label)
-        state.update { it.copy(labels = store.labels()) }
+        val net = state.value.network
+        store.setLabel(net, h, label)
+        state.update { it.copy(labels = store.labels(net)) }
     }
 
     // ---------------- history ----------------
@@ -488,13 +564,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (r0.rulesVersion == Vuln.revision) r0 to null
                 else current(r0).let { it to Vuln.diff(r0, it).added.size }
             }
-            val prev = withContext(Dispatchers.IO) { store.previous(r.network.networkKey, r.id, r.policy ?: Templates.DISCOVERY.id) }
+            val prev = withContext(Dispatchers.IO) { store.previous(r.network.networkKey, r.id, r.policy ?: Templates.DISCOVERY.id, r.range) }
             state.update {
                 it.copy(
-                    viewingHistory = r, hosts = r.hosts.associateBy { h -> h.ip }, network = r.network, policy = r.policy,
+                    viewingHistory = r, hosts = r.hosts.associateBy { h -> h.ip }, network = r.network, policy = r.policy, scanRange = r.range, wifi = r.wifi,
                     lastScanAt = r.id, finishedAt = r.finishedAt, scanSource = null,
                     diff = prev?.let { p -> Store.diff(r.hosts, p.hosts) }, selectedIp = null, detail = null,
-                    known = store.known(r.network.networkKey), tab = Tab.SCAN, phase = "Viewing saved scan",
+                    known = store.known(r.network.networkKey), labels = store.labels(r.network), tab = Tab.SCAN, phase = "Viewing saved scan",
                     toast = added?.let { n -> "Live results: rated again with current rules" + if (n > 0) " · $n new finding${if (n > 1) "s" else ""}" else "" },
                 )
             }
@@ -520,15 +596,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val res = withContext(Dispatchers.IO) {
                 Vuln.ensureLoaded(ctx)
                 val r = current(r0)
-                val p = store.previous(r.network.networkKey, r.id, r.policy ?: Templates.DISCOVERY.id)?.let { current(it) }
+                val p = store.previous(r.network.networkKey, r.id, r.policy ?: Templates.DISCOVERY.id, r.range)?.let { current(it) }
                 val fd = p?.let { Vuln.diff(it, r) }
-                CompareResult(r, p, p?.let { Store.diff(r.hosts, it.hosts) }, fd?.added.orEmpty(), fd?.removed.orEmpty())
+                CompareResult(r, p, p?.let { Store.diff(r.hosts, it.hosts) }, fd?.added.orEmpty(), fd?.removed.orEmpty(), store.labels(r.network))
             }
             state.update { it.copy(compare = res) }
         }
     }
 
     fun closeCompare() = state.update { it.copy(compare = null) }
+
+    fun setLogFilter(f: LogFilter) = state.update { it.copy(logFilter = f) }
 
     // ---------------- reports ----------------
     fun setReport(o: ReportOptions) { store.reportOptions = o; state.update { it.copy(report = o) } }
@@ -539,7 +617,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val id = s.lastScanAt ?: System.currentTimeMillis()
             val saved = s.history.firstOrNull { h -> h.id == id }
             ScanRecord(id, id, saved?.durationMs ?: s.finishedAt?.let { f -> f - id } ?: 0, saved?.network ?: it, s.hostList,
-                policy = s.policy, rulesVersion = Vuln.revision)
+                policy = s.policy, rulesVersion = Vuln.revision, range = saved?.range ?: s.scanRange, wifi = s.wifi ?: saved?.wifi)
         }
 
     private fun exportWith(record: ScanRecord?, share: (ScanRecord) -> Unit) {
@@ -555,16 +633,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** The full report: PDF, HTML, findings CSV or JSON. */
-    fun export(fmt: ExportFormat, record: ScanRecord? = null) {
-        val labels = state.value.labels
-        exportWith(record) { Report.share(ctx, it, fmt, labels, store.reportOptions) }
-    }
+    fun export(fmt: ExportFormat, record: ScanRecord? = null) =
+        exportWith(record) { Report.share(ctx, it, fmt, store.labels(it.network), store.reportOptions) }
 
     /** The device list: IP, hostname, MAC, vendor, type, OS, open ports and risk of every device. */
-    fun exportDevices(fmt: ListFormat, record: ScanRecord? = null) {
-        val labels = state.value.labels
-        exportWith(record) { Report.shareDevices(ctx, it, fmt, labels, store.known(it.network.networkKey)) }
-    }
+    fun exportDevices(fmt: ListFormat, record: ScanRecord? = null) =
+        exportWith(record) { Report.shareDevices(ctx, it, fmt, store.labels(it.network), store.known(it.network.networkKey)) }
 
     // ---------------- vulnerabilities view ----------------
     fun setVulnFilter(f: FindingFilter) = state.update { it.copy(vulnFilter = f) }
@@ -698,8 +772,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // ---------------- tools ----------------
-    fun setToolKind(k: ToolKind) = state.update { it.copy(toolKind = k) }
-    fun setToolInput(s: String) = state.update { it.copy(toolInput = s) }
+    fun setToolKind(k: ToolKind) = state.update { it.copy(toolKind = k, toolMacFor = null, toolMac = "") }
+    fun setToolInput(s: String) = state.update { it.copy(toolInput = s, toolMacFor = null, toolMac = "") }
+    fun setToolMac(s: String) = state.update { it.copy(toolMac = s) }
 
     /** Fills the tool input from a scanned device, using the port the tool needs. */
     fun pickToolHost(h: Host, port: Int? = null) {
@@ -720,7 +795,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             ToolTarget.MAC -> h.mac ?: h.ip
             else -> h.ip
         }
-        state.update { it.copy(toolInput = arg) }
+        setToolInput(arg)
     }
 
     fun runTool(kind: ToolKind = state.value.toolKind, input: String = state.value.toolInput) {
@@ -728,7 +803,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val arg = input.trim()
         if (arg.isEmpty()) { toast("Enter a ${kind.hint}"); return }
         state.update { s ->
-            s.copy(toolKind = kind, toolInput = arg,
+            val asked = s.toolMacFor != null && s.toolKind == kind && s.toolInput.trim() == arg
+            s.copy(toolKind = kind, toolInput = arg, toolMacFor = s.toolMacFor.takeIf { asked }, toolMac = if (asked) s.toolMac else "",
                 toolRecent = (listOf(ToolRun(kind, arg, System.currentTimeMillis())) + s.toolRecent.filterNot { it.kind == kind && it.arg == arg }).take(8))
         }
         toolJob = viewModelScope.launch {
@@ -742,20 +818,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     ToolKind.BANNER -> NetTools.banner(arg)
                     ToolKind.HTTP -> NetTools.http(arg)
                     ToolKind.TLS -> NetTools.tls(arg)
-                    ToolKind.NAMES -> NetTools.names(arg)
-                    ToolKind.MAC -> { NetTools.mac(arg).forEach(::append); null }
+                    ToolKind.NAMES -> NetTools.names(arg, withContext(Dispatchers.IO) { NetInfo.snapshot(ctx) })
+                    ToolKind.MAC -> { (if (NetTools.isMac(arg)) arg else macOf(arg)?.second)?.let { NetTools.mac(it).forEach(::append) }; null }
                     ToolKind.SUBNET -> { NetTools.subnet(arg).forEach(::append); null }
                     ToolKind.CHECK -> {
                         val h = state.value.hosts[arg]
                         if (h == null) { append("$arg is not in the scan on screen. Scan the network, then pick the device."); null }
                         else NetTools.checks(h, deviceTemplate())
                     }
-                    ToolKind.WOL -> {
-                        val n = state.value.network
-                        val bc = n?.localIp?.let { Tools.broadcastOf(it, n.prefix) } ?: "255.255.255.255"
-                        val r = withContext(Dispatchers.IO) { Tools.wakeOnLan(arg, bc) }
-                        append(r); null
-                    }
+                    ToolKind.WOL -> { macOf(arg)?.let { (device, mac) -> wake(device, mac) }; null }
                     ToolKind.PORTS -> {
                         val ip = arg.substringBefore(' ')
                         val spec = arg.substringAfter(' ', "")
@@ -786,6 +857,41 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             } finally {
                 state.update { it.copy(toolRunning = false) }
             }
+        }
+    }
+
+    /**
+     * The MAC of what was typed into a MAC tool: a MAC, an IP or a device name. Null when it is not known; then the reason is
+     * in the output and, for a device, a field to type its MAC into is on screen.
+     */
+    private suspend fun macOf(arg: String): Pair<MacFinder.Device, String>? = withContext(Dispatchers.IO) {
+        val s = state.value
+        val d = MacFinder(s.network, s.hostList, s.labels, store.list(), store.macs(s.network)).find(arg)
+        if (d == null) { append("\"$arg\" is not a MAC address, an IP or a device of this network."); return@withContext null }
+        if (s.toolMacFor != null && s.toolMac.isNotBlank()) {
+            val mac = Oui.find(s.toolMac)
+            if (mac == null) { append("error: \"${s.toolMac}\" is not a MAC address. It looks like 3C:5A:B4:12:34:56."); return@withContext null }
+            (d.hostname ?: d.ip)?.let { store.setMac(s.network, it, mac) }
+            state.update { it.copy(toolMacFor = null, toolMac = "") }
+            return@withContext d to mac
+        }
+        val mac = d.mac ?: d.ip?.let { ip -> NameResolvers.netbiosSweep(listOf(ip), 1200)[ip]?.mac ?: Discovery.arpTable()[ip] }
+        if (mac == null) {
+            append("The MAC address of ${d.name} is not known: Android hides it. Enter it once, then it is remembered.")
+            state.update { it.copy(toolMacFor = d.name) }
+        }
+        mac?.let { d to it }
+    }
+
+    private suspend fun wake(d: MacFinder.Device, mac: String) = withContext(Dispatchers.IO) {
+        val net = NetInfo.snapshot(ctx)
+        val targets = Wake.targets(net.localIp, net.prefix, d.ip)
+        val r = Wake.send(mac, net.localIp, targets)
+        if (r.sent == 0) append("error: ${r.error ?: "no packet could be sent"}")
+        else {
+            append("Magic packet sent to $mac" + if (d.name != mac) " (${d.name})" else "")
+            append("on ${net.label} via ${targets.joinToString(", ")}")
+            append("The computer wakes only if Wake-on-LAN is on in its BIOS and network card settings.")
         }
     }
 

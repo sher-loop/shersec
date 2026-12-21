@@ -20,6 +20,14 @@ object Glyphs {
     const val CAMERA = "M3 7.5l13-3.2 1.8 6.4-13 3.2z M17.3 8.2l3.7-1.3v5l-2.9 1 M8.5 12.8l.9 4.2H4.5 M4.5 15v5"
     const val IOT = "M7.5 7.5h9v9h-9z M10 3.5v4 M14 3.5v4 M10 16.5v4 M14 16.5v4 M3.5 10h4 M3.5 14h4 M16.5 10h4 M16.5 14h4"
     const val NAS = "M6 2.5h12a1 1 0 0 1 1 1v17a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-17a1 1 0 0 1 1-1Z M8.5 6.5h7 M8.5 10h7 M8.5 13.5h7 M12 18h.01"
+    /** A brick wall. */
+    const val FIREWALL = "M3.5 5h17v14h-17z M3.5 9.7h17 M3.5 14.3h17 M9 5v4.7 M15 5v4.7 M6.2 9.7v4.6 M12 9.7v4.6 M17.8 9.7v4.6 M9 14.3V19 M15 14.3V19"
+    /** A box of ports between two crossing arrows, the usual switch symbol. */
+    const val SWITCH = "M3.5 9h17a1.5 1.5 0 0 1 1.5 1.5v3a1.5 1.5 0 0 1-1.5 1.5h-17A1.5 1.5 0 0 1 2 13.5v-3A1.5 1.5 0 0 1 3.5 9Z " +
+        "M6 12h.01 M9 12h.01 M12 12h.01 M15 12h3 M7 5h10 M14.5 3l2.5 2-2.5 2 M17 19H7 M9.5 17L7 19l2.5 2"
+    /** A ceiling puck sending radio waves. */
+    const val ACCESS_POINT = "M4.5 15.5h15a1.5 1.5 0 0 1 1.5 1.5v1.5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5V17a1.5 1.5 0 0 1 1.5-1.5Z " +
+        "M7 17.75h.01 M9 12.5a4.2 4.2 0 0 1 6 0 M6 9.3a8.5 8.5 0 0 1 12 0 M3.2 6.2a12.5 12.5 0 0 1 17.6 0"
     const val UNKNOWN = "M12 3a9 9 0 1 1 0 18a9 9 0 1 1 0-18Z M9.6 9.4a2.5 2.5 0 0 1 4.85.85c0 1.65-2.45 2.2-2.45 3.75 M12 17h.01"
 
     // ---------------------------------------------------------------- interface
@@ -31,6 +39,10 @@ object Glyphs {
     const val TERMINAL = "M4 4.5h16a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-13a1 1 0 0 1 1-1Z M7 9.5l3 2.5-3 2.5 M12.5 15h4.5"
     const val CLOCK = "M12 3a9 9 0 1 1 0 18a9 9 0 1 1 0-18Z M12 7v5l3.5 2"
     const val SLIDERS = "M4 6.5h9 M17 6.5h3 M15 4.5v4 M4 12h3 M11 12h9 M9 10v4 M4 17.5h11 M19 17.5h1 M17 15.5v4"
+    const val GEAR = "M10.5 5.2L10.7 2.7A9.4 9.4 0 0 1 13.3 2.7L13.5 5.2A7 7 0 0 1 15.8 6.1L17.7 4.5A9.4 9.4 0 0 1 19.5 6.3L17.9 8.2A7 7 0 0 1 18.8 10.5L21.3 10.7A9.4 9.4 0 0 1 21.3 13.3L18.8 13.5A7 7 0 0 1 17.9 15.8L19.5 17.7A9.4 9.4 0 0 1 17.7 19.5L15.8 17.9A7 7 0 0 1 13.5 18.8L13.3 21.3A9.4 9.4 0 0 1 10.7 21.3L10.5 18.8" +
+        "A7 7 0 0 1 8.2 17.9L6.3 19.5A9.4 9.4 0 0 1 4.5 17.7L6.1 15.8A7 7 0 0 1 5.2 13.5L2.7 13.3A9.4 9.4 0 0 1 2.7 10.7L5.2 10.5A7 7 0 0 1 6.1 8.2L4.5 6.3A9.4 9.4 0 0 1 6.3 4.5L8.2 6.1A7 7 0 0 1 10.5 5.2Z" +
+        " M12 9.1a2.9 2.9 0 1 1 0 5.8a2.9 2.9 0 1 1 0-5.8Z"
+    const val LAYERS = "M12 3l9 4.6-9 4.6-9-4.6z M3.2 12.2l8.8 4.5 8.8-4.5 M3.2 16.5l8.8 4.5 8.8-4.5"
     const val GLOBE = "M12 3a9 9 0 1 1 0 18a9 9 0 1 1 0-18Z M3 12h18 M12 3c2.6 2.7 3.9 5.7 3.9 9s-1.3 6.3-3.9 9c-2.6-2.7-3.9-5.7-3.9-9S9.4 5.7 12 3Z"
     const val LENS = "M10.5 3.5a7 7 0 1 1 0 14a7 7 0 1 1 0-14Z M15.5 15.5l5 5"
     const val PALETTE = "M12 3a9 9 0 0 0 0 18c1.1 0 1.8-.8 1.8-1.7 0-1.4-1.3-1.7-1.3-2.9 0-1 .8-1.7 1.8-1.7h2.3a3.6 3.6 0 0 0 3.6-3.6C20.2 6.6 16.5 3 12 3Z M7.5 11.5h.01 M9.5 7.5h.01 M14.5 7.5h.01"
@@ -69,6 +81,9 @@ object Glyphs {
 
     fun device(t: DeviceType): String = when (t) {
         DeviceType.ROUTER -> ROUTER
+        DeviceType.FIREWALL -> FIREWALL
+        DeviceType.SWITCH -> SWITCH
+        DeviceType.ACCESS_POINT -> ACCESS_POINT
         DeviceType.SELF -> SELF
         DeviceType.PHONE -> PHONE
         DeviceType.COMPUTER -> COMPUTER
@@ -79,6 +94,24 @@ object Glyphs {
         DeviceType.IOT -> IOT
         DeviceType.NAS -> NAS
         DeviceType.UNKNOWN -> UNKNOWN
+    }
+
+    /** Icon of a scan type, by its template id. */
+    fun template(id: String): String = when (id) {
+        "all" -> LAYERS
+        "discovery" -> SCAN
+        "basic" -> TARGET
+        "advanced" -> SLIDERS
+        "full" -> SHIELD_OK
+        "x-kev" -> WARN
+        "x-smb" -> COMPUTER
+        "x-db" -> SERVER
+        "x-iot" -> CAMERA
+        "x-tls" -> LOCK
+        "x-web" -> BROWSER
+        "x-gear" -> FIREWALL
+        "x-remote", "x-regresshion" -> TERMINAL
+        else -> SCAN
     }
 
     /** Inline SVG for HTML reports. */

@@ -1,5 +1,7 @@
 package com.infrascan.vuln
 
+import com.infrascan.net.DeviceType
+import com.infrascan.net.Gear
 import com.infrascan.net.Host
 import com.infrascan.net.OpenPort
 import com.infrascan.net.Severity
@@ -55,7 +57,7 @@ class Plugin(
 
 object Plugins {
     /** Bump when checks change, so saved scans are re-evaluated ("live results"). */
-    const val VERSION = 1
+    const val VERSION = 2
 
     private const val NVD = "https://nvd.nist.gov/vuln/detail/"
 
@@ -69,7 +71,9 @@ object Plugins {
 
     private fun hasFact(c: Ctx, ns: String, port: Int, name: String, value: String) = c.fact(ns, port, name) == value
 
-    val ALL: List<Plugin> by lazy { remote + windows + ssh + tls + web + databases + containers + iot + services + unsupported + local }
+    val ALL: List<Plugin> by lazy { remote + windows + ssh + tls + web + databases + containers + iot + services + unsupported + local + GearPlugins.ALL }
+
+    private val GEAR_TYPES = setOf(DeviceType.ROUTER, DeviceType.FIREWALL, DeviceType.SWITCH, DeviceType.ACCESS_POINT)
 
     fun byId(id: String): Plugin? = ALL.firstOrNull { it.id == id || id.startsWith(it.id + "-") }
 
@@ -308,11 +312,13 @@ object Plugins {
             "The server shows its out-of-the-box welcome page, which suggests an unused or unmanaged install.",
             "Remove the default site or the web server if it is not used.",
         ) { c -> c.ports("http").mapNotNull { p -> c.fact("http", p, "default")?.let { Hit(p, evidence = it) } } },
-        Plugin("IS-ROUTER-HTTP", Family.WEB, Severity.LOW, "Router admin page over HTTP only",
-            "The gateway's web interface has no HTTPS, so the admin password crosses the network in cleartext.",
-            "Enable HTTPS management on the router, or manage it only from a wired connection.", cvss = 2.6,
+        Plugin("IS-ROUTER-HTTP", Family.WEB, Severity.LOW, "Admin page over HTTP only",
+            "The web interface of this router, firewall, switch or access point has no HTTPS, so the admin password crosses the network in cleartext.",
+            "Turn on HTTPS management and turn plain HTTP off, or manage the device only from a wired admin network.", cvss = 2.6,
         ) { c ->
-            if (c.host.isGateway && listOf(80, 8080, 8000).any { c.has(it) } && listOf(443, 8443).none { c.has(it) }) listOf(Hit(listOf(80, 8080, 8000).first { c.has(it) }))
+            val gear = c.host.isGateway || c.host.type in GEAR_TYPES || Gear.identify(c.host)?.kind in GEAR_TYPES
+            if (gear && listOf(80, 8080, 8000).any { c.has(it) } && listOf(443, 8443, 4443, 4444, 9443, 10443).none { c.has(it) })
+                listOf(Hit(listOf(80, 8080, 8000).first { c.has(it) }))
             else emptyList()
         },
     )

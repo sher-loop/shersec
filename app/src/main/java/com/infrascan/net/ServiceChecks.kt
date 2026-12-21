@@ -1,6 +1,7 @@
 package com.infrascan.net
 
 import com.infrascan.data.CredentialStore
+import com.infrascan.vuln.Family
 import com.infrascan.vuln.Products
 import com.infrascan.vuln.ScanTemplate
 import com.infrascan.vuln.Vuln
@@ -35,7 +36,8 @@ object ServiceChecks {
             if (b.startsWith("SSH-")) go { Checks.ssh(ip, p.port) }
             if (b.startsWith("RFB ")) go { Checks.vnc(ip, p.port) }
             if (tls) go { Checks.tls(ip, p.port) }
-            if (t.webChecks && isHttp(p)) go { Checks.web(ip, p.port, tls, deep = true) }
+            // Firewall and controller admin ports are web pages even when the quick banner probe missed the HTTP part.
+            if (t.webChecks && (isHttp(p) || (tls && p.port in Banner.GEAR_TLS_PORTS))) go { Checks.web(ip, p.port, tls, deep = true) }
             when (p.port) {
                 445 -> go { Checks.smb(ip) }
                 3389 -> go { Checks.rdp(ip, p.port) }
@@ -47,6 +49,8 @@ object ServiceChecks {
         }
         val out = LinkedHashMap<String, String>()
         jobs.awaitAll().forEach { out.putAll(it) }
+        // Network gear: SNMP details, Ubiquiti discovery and the maker's VPN portal, once the pages and certificates are in.
+        if (t.serviceChecks && Family.NETWORK in t.families) out.putAll(Gear.collect(h.copy(facts = h.facts + out)))
         if (t.credentialed && creds != null) out.putAll(credentialed(h, creds))
         out
     }
@@ -60,8 +64,8 @@ object ServiceChecks {
     }
 
     /**
-     * New facts in, finished host out: products per port, OS, a name from SMB when nothing else
-     * named the host, device type and findings.
+     * New facts in, finished host out: products per port, OS, a name from SMB or Remote Desktop when
+     * nothing else named the host, device type and findings.
      */
     fun finish(h0: Host, facts: Map<String, String>?, t: ScanTemplate, keepCred: Boolean = true): Host {
         var h = h0
@@ -74,8 +78,14 @@ object ServiceChecks {
             p.copy(product = Products.detect(text).firstOrNull()?.label ?: p.product)
         })
         if (h.hostname == null) {
-            (h.facts["smb.dnsName"] ?: h.facts["smb.netbios"])?.takeIf { it.isNotBlank() }?.let { h = h.copy(hostname = it, nameSource = "SMB") }
+            val rdp = h.facts.entries.firstOrNull { it.key.startsWith("rdp.") && it.key.endsWith(".name") }?.value
+            DeviceNames.pick(h.ip, listOf(NameHint(h.facts["smb.dnsName"], "SMB"), NameHint(h.facts["smb.netbios"], "SMB"),
+                NameHint(rdp, "RDP certificate"), NameHint(h.facts["ubnt.name"], "Ubiquiti discovery")))
+                ?.let { (name, src) -> h = h.copy(hostname = name, nameSource = src) }
         }
+        // Ubiquiti discovery tells the MAC, which Android hides.
+        if (h.mac == null) h.facts["ubnt.mac"]?.takeIf { Oui.plausible(it) }?.let { m -> h = h.copy(mac = m, vendor = h.vendor ?: Oui.vendor(m)) }
+        Gear.identify(h)?.let { g -> h = h.copy(extra = Gear.extras(h, g)) }
         if (!h.isSelf) OsGuess.guess(h)?.let { (os, src) -> h = h.copy(os = os, osSource = src) }
         h = h.copy(type = Classifier.guess(h))
         return h.copy(findings = Vuln.evaluate(h, t))

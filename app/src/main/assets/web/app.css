@@ -104,7 +104,7 @@ p { margin: 0; }
   border-radius: var(--r2); background: var(--bg); color: var(--dim); }
 .input:focus-within { border-color: var(--accent); }
 .input input { flex: 1; min-width: 0; background: none; border: 0; outline: none; color: var(--fg); padding: 8px 0; }
-.select { min-height: 38px; padding: 0 12px; border: 1px solid var(--line2); border-radius: var(--r2); background: var(--bg); color: var(--fg); }
+.select { min-height: 38px; max-width: 100%; padding: 0 12px; border: 1px solid var(--line2); border-radius: var(--r2); background: var(--bg); color: var(--fg); }
 .toggle { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; color: var(--mid); font-size: 13px; user-select: none; }
 .toggle input { accent-color: var(--accent); width: 16px; height: 16px; }
 
@@ -199,6 +199,11 @@ p { margin: 0; }
 .when .w .l { font-size: 11px; letter-spacing: .1em; text-transform: uppercase; color: var(--dim); }
 .when .w .v { color: var(--strong); font-variant-numeric: tabular-nums; }
 .scan-ctl { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
+.input.range { flex: 1 1 240px; max-width: 340px; }
+.input.range input { font-family: var(--mono, monospace); }
+.input.bad { border-color: var(--crit); }
+.range-note { flex-basis: 100%; text-align: right; }
+.range-err { color: var(--crit); }
 .phase { font-family: var(--mono); color: var(--mid); font-size: 13px; }
 
 /* bars (type breakdown) */
@@ -364,6 +369,8 @@ p { margin: 0; }
   .main { padding: 18px 14px 50px; }
   .live { grid-template-columns: 1fr; }
   .scan-ctl { justify-content: flex-start; }
+  .input.range { max-width: none; }
+  .range-note { text-align: left; }
   .live .when, .scan .times { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .issue-b { padding: 4px 14px 18px; }
   .issue-h { grid-template-columns: 76px minmax(0, 1fr); padding: 12px 14px; }
@@ -373,6 +380,11 @@ p { margin: 0; }
   .dev { grid-template-columns: 44px minmax(0, 1fr) auto; }
   .dev .c-meta { display: none; }
   .kv { grid-template-columns: 104px minmax(0, 1fr); }
+}
+@media (max-width: 560px) {
+  .scan { grid-template-columns: minmax(0, 1fr); }
+  .scan .counts { justify-content: flex-start; }
+  .when .v.ellipsis { white-space: normal; }
 }
 @media print {
   .side, .topbar, .drawer, .toast, .scan-ctl, .page-head .actions { display: none !important; }

@@ -3,7 +3,9 @@ package com.infrascan.work
 import android.content.Context
 import android.net.wifi.WifiManager
 import android.os.PowerManager
+import com.infrascan.net.Targets
 import com.infrascan.data.CredentialStore
+import com.infrascan.data.DeviceMemory
 import com.infrascan.data.Fmt
 import com.infrascan.data.ScanDiff
 import com.infrascan.data.Store
@@ -13,6 +15,9 @@ import com.infrascan.net.NetworkSnapshot
 import com.infrascan.net.Oui
 import com.infrascan.net.ScanEngine
 import com.infrascan.net.ScanRecord
+import com.infrascan.net.WifiAudit
+import com.infrascan.net.WifiScan
+import com.infrascan.vuln.Family
 import com.infrascan.vuln.Templates
 import com.infrascan.vuln.Vuln
 import kotlinx.coroutines.CancellationException
@@ -40,10 +45,14 @@ data class LiveScan(
     val diff: ScanDiff? = null,
     /** "app" or "web". */
     val source: String = "app",
+    /** The range being scanned, as typed; null = the whole network. */
+    val range: String? = null,
+    /** The Wi-Fi heard during the scan, when the scan type checks Wi-Fi. */
+    val wifi: WifiAudit? = null,
 ) {
     fun toRecord(): ScanRecord? = network?.takeIf { id > 0 }?.let {
         ScanRecord(id, id, (finishedAt ?: System.currentTimeMillis()) - id, it, hosts.values.sortedBy { h -> h.ipSortKey },
-            policy = templateId, rulesVersion = Vuln.revision)
+            policy = templateId, rulesVersion = Vuln.revision, range = range, wifi = wifi)
     }
 }
 
@@ -58,42 +67,52 @@ object ScanHub {
 
     val running: Boolean get() = job?.isActive == true
 
-    /** Starts a scan of the network the phone is on. Returns why it could not start, or null. */
-    suspend fun start(context: Context, templateId: String, source: String): String? {
+    /** Starts a scan of the network the phone is on, or of [range] ("10.0.0.0-10.0.1.254"). Returns why it could not start, or null. */
+    suspend fun start(context: Context, templateId: String, source: String, range: String? = null): String? {
         val ctx = context.applicationContext
         if (running) return "A scan is already running"
         val net = withContext(Dispatchers.IO) { NetInfo.snapshot(ctx) }
         if (net.localIp == null) return "No LAN connection: join a Wi-Fi network first"
+        val targets = range?.takeIf { it.isNotBlank() }?.let { text ->
+            when (val p = Targets.parse(text, net)) {
+                is Targets.Parsed.Bad -> return p.why
+                is Targets.Parsed.Ok -> p.range
+            }
+        }
         synchronized(this) {
             if (running) return "A scan is already running"
-            job = scope.launch { run(ctx, net, templateId, source) }
+            job = scope.launch { run(ctx, net, templateId, source, targets) }
         }
         return null
     }
 
     fun stop() { job?.cancel() }
 
-    private suspend fun run(ctx: Context, net: NetworkSnapshot, templateId: String, source: String) {
+    private suspend fun run(ctx: Context, net: NetworkSnapshot, templateId: String, source: String, targets: Targets.Range?) {
         val store = Store(ctx)
         withContext(Dispatchers.IO) { Oui.load(ctx); Vuln.ensureLoaded(ctx) }
         val t = Templates.resolve(Templates.byId(templateId), store.advanced)
         val creds = if (t.credentialed) CredentialStore(ctx) else null
         val start = System.currentTimeMillis()
-        state.value = LiveScan(id = start, running = true, phase = "Starting · ${t.name}", templateId = t.id, network = net, source = source)
+        state.value = LiveScan(id = start, running = true, phase = "Starting · ${t.name}", templateId = t.id, network = net, source = source, range = targets?.text)
         val wm = ctx.getSystemService(Context.WIFI_SERVICE) as WifiManager
         val lock = wm.createMulticastLock("infrascan").apply { setReferenceCounted(false); acquire() }
         val pm = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
         val wake = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "shersec:scan").apply { setReferenceCounted(false); acquire(30 * 60_000L) }
         try {
+            // The networks the radio heard: the phone's own scan list, read once at the start.
+            val wifi = if (Family.WIFI in t.families) runCatching { WifiScan.read(ctx, net) }.getOrNull() else null
+            if (wifi != null) state.update { it.copy(wifi = wifi) }
             val hosts = ScanEngine(ctx).discover(
-                net, t, creds,
+                net, t, creds, memory = { DeviceMemory(store.list(), net) }, range = targets?.addresses,
                 onHost = { h -> state.update { it.copy(hosts = it.hosts + (h.ip to h)) } },
                 onProgress = { p -> state.update { it.copy(progress = p.fraction, phase = p.phase) } },
             )
             val now = System.currentTimeMillis()
-            val rec = ScanRecord(start, start, now - start, net, hosts, policy = t.id, rulesVersion = Vuln.revision, evaluatedAt = now)
+            val rec = ScanRecord(start, start, now - start, net, hosts, policy = t.id, rulesVersion = Vuln.revision, evaluatedAt = now,
+                range = targets?.text, wifi = wifi)
             val diff = withContext(Dispatchers.IO) {
-                val prev = store.previous(net.networkKey, start, t.id)
+                val prev = store.previous(net.networkKey, start, t.id, targets?.text)
                 store.save(rec)
                 prev?.let { Store.diff(hosts, it.hosts) }
             }
@@ -102,7 +121,7 @@ object ScanHub {
                     diff = diff, phase = "Done · ${hosts.size} hosts in ${Fmt.duration(now - start)}")
             }
             if (!AppVisibility.foreground && store.notifyOnFinish) {
-                Notifier.scanDone(ctx, "${t.name} finished · ${net.ssid ?: net.cidr ?: "network"}",
+                Notifier.scanDone(ctx, "${t.name} finished · ${net.label}" + (targets?.let { " · ${it.text}" } ?: ""),
                     Notifier.summary(hosts, diff?.added?.size, null), rec.id)
             }
         } catch (e: CancellationException) {

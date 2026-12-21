@@ -10,11 +10,14 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.infrascan.data.CredentialStore
+import com.infrascan.data.DeviceMemory
 import com.infrascan.data.ScheduleConfig
 import com.infrascan.data.Store
 import com.infrascan.net.NetInfo
 import com.infrascan.net.ScanEngine
 import com.infrascan.net.ScanRecord
+import com.infrascan.net.WifiScan
+import com.infrascan.vuln.Family
 import com.infrascan.vuln.Templates
 import com.infrascan.vuln.Vuln
 import kotlinx.coroutines.withTimeoutOrNull
@@ -50,14 +53,15 @@ class ScanWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
         val wm = ctx.getSystemService(Context.WIFI_SERVICE) as WifiManager
         val lock = wm.createMulticastLock("infrascan-schedule").apply { setReferenceCounted(false); acquire() }
         val start = System.currentTimeMillis()
+        val wifi = if (Family.WIFI in t.families) runCatching { WifiScan.read(ctx, net) }.getOrNull() else null
         val hosts = try {
-            withTimeoutOrNull(9 * 60_000L) { ScanEngine(ctx).discover(net, t, creds, onHost = {}, onProgress = {}) }
+            withTimeoutOrNull(9 * 60_000L) { ScanEngine(ctx).discover(net, t, creds, memory = { DeviceMemory(store.list(), net) }, onHost = {}, onProgress = {}) }
         } finally {
             lock.release()
         } ?: return Result.success()
 
         val now = System.currentTimeMillis()
-        val rec = ScanRecord(start, start, now - start, net, hosts, policy = t.id, rulesVersion = Vuln.revision, evaluatedAt = now)
+        val rec = ScanRecord(start, start, now - start, net, hosts, policy = t.id, rulesVersion = Vuln.revision, evaluatedAt = now, wifi = wifi)
         val prev = store.previous(net.networkKey, start, t.id)
         store.save(rec)
         val newDevices = prev?.let { Store.diff(hosts, it.hosts).added.size }

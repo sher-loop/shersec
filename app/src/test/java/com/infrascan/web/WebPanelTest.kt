@@ -275,6 +275,30 @@ class WebPanelTest {
         assertNull(PasswordHash.problem("long enough"))
     }
 
+    @Test fun scanRange() {
+        val c = login()
+        val q = { s: String -> send("GET", "/api/range?q=" + java.net.URLEncoder.encode(s, "UTF-8"), cookie = c).json() }
+        val ok = q("10.0.0.0 to 10.0.1.254")
+        assertTrue(ok.getBoolean("ok")); assertEquals(511, ok.getInt("count")); assertEquals("10.0.0.0-10.0.1.254", ok.getString("text"))
+        assertEquals("10.0.0.1 – 10.0.1.254", q("10.0.0.0/23").getString("span"))
+        val pub = q("8.8.8.0/24")
+        assertFalse(pub.getBoolean("ok")); assertTrue(pub.getString("error"), pub.getString("error").startsWith("8.8.8.1 is not a local address"))
+        assertEquals(401, send("GET", "/api/range?q=10.0.0.1").status)
+
+        val refused = send("POST", "/api/scan", cookie = c, body = """{"template":"basic","range":"8.8.8.0/24"}""")
+        assertEquals(400, refused.status); assertTrue(refused.text.contains("not a local address"))
+        assertEquals(400, send("POST", "/api/scan", cookie = c, body = """{"template":"basic","range":42}""").status)
+        assertEquals(null, backend.started)
+        assertEquals(200, send("POST", "/api/scan", cookie = c, body = """{"template":"basic","range":" 10.0.0.0 - 10.0.1.254 "}""").status)
+        assertEquals("basic", backend.started); assertEquals("10.0.0.0-10.0.1.254", backend.startedRange)
+        assertEquals(200, send("POST", "/api/scan", cookie = c, body = """{"template":"basic","range":null}""").status)
+        assertEquals("null is the whole network", null, backend.startedRange)
+        assertEquals(200, send("POST", "/api/scan", cookie = c, body = """{"template":"basic","range":"  "}""").status)
+        assertEquals(null, backend.startedRange)
+        val net = send("GET", "/api/state", cookie = c).json().getJSONObject("network")
+        assertEquals("192.168.50.0/24", net.getString("scanned")); assertEquals(254, net.getInt("scannedCount"))
+    }
+
     @Test fun scanListAndDetailCarryTimesNamesAndEvidence() {
         val c = login()
         val list = JSONArray(send("GET", "/api/scans", cookie = c).text)
@@ -501,6 +525,7 @@ class WebPanelTest {
         private val self = Host("192.168.50.10", type = DeviceType.SELF, isSelf = true)
         val rec = ScanRecord(1_700_000_000_000L, 1_700_000_000_000L, 95_000L, net, listOf(gateway, phone, self), policy = "basic")
         var started: String? = null
+        var startedRange: String? = null
         var startError: String? = null
         var stopped = false
         var exported: ExportFormat? = null
@@ -509,10 +534,10 @@ class WebPanelTest {
         override fun live() = LiveScan(id = rec.id, finishedAt = rec.finishedAt, saved = true, templateId = "basic")
         override fun records() = listOf(rec)
         override fun record(id: Long) = rec.takeIf { it.id == id }
-        override fun labels() = mapOf(phone.key to "Lab phone", gateway.key to "Gateway")
+        override fun labels(net: NetworkSnapshot?) = mapOf(phone.key to "Lab phone", gateway.key to "Gateway")
         override fun known(networkKey: String) = setOf(gateway.key)
         override fun palette(): Palette = Palettes.BAKER
-        override fun startScan(templateId: String): String? = startError ?: run { started = templateId; null }
+        override fun startScan(templateId: String, range: String?): String? = startError ?: run { started = templateId; startedRange = range; null }
         override fun stopScan() { stopped = true }
         override fun export(r: ScanRecord, f: ExportFormat): ByteArray { exported = f; return "report:${f.name}".toByteArray() }
     }

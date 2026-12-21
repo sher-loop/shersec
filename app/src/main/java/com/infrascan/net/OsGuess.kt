@@ -16,24 +16,35 @@ object OsGuess {
             return Lifecycle.windowsName(v[0], v[1], v[2]) to "SMB"
         }
         f["smb.lanman"]?.takeIf { "Samba" in it }?.let { return "Linux / Unix ($it)" to "SMB" }
+        Gear.identify(h)?.takeIf { !it.weak }?.let { g ->
+            // A bare version says little in the OS column: "Ubiquiti firmware 6.5.59".
+            g.firmwareLabel?.let { return (if (g.os == null) "${g.vendor} firmware $it" else it) to g.source } ?: g.os?.let { return it to g.source }
+        }
         h.extra["sysDescr"]?.let { d -> snmp(d)?.let { return it to "SNMP" } }
         h.openPorts.mapNotNull { it.banner }.forEach { b -> ssh(b)?.let { return it to "SSH banner" } }
         val banners = h.openPorts.mapNotNull { it.banner } + listOfNotNull(h.extra["UPnP server"])
         banners.forEach { b -> header(b)?.let { return it to "service banner" } }
-        val ports = h.openPorts.map { it.port }.toSet()
+        val ports = h.seenPorts
         val vendor = h.vendor.orEmpty().lowercase()
         val mdns = h.extra["mDNS"].orEmpty()
         when {
+            isMacName(h) -> return "Apple macOS" to "name"
             62078 in ports || "_apple-mobdev" in mdns -> return "Apple iOS / iPadOS" to "services"
             "apple" in vendor && (548 in ports || 5900 in ports || "_afpovertcp" in mdns || "_ssh" in mdns) -> return "Apple macOS" to "services"
             "_googlecast" in mdns || 8008 in ports && 8009 in ports -> return "Android TV / Google Cast (Linux)" to "services"
             "raspberry" in vendor -> return "Linux (Raspberry Pi)" to "vendor"
             "espressif" in vendor -> return "ESP32 / ESP8266 firmware" to "vendor"
             135 in ports && 445 in ports -> return "Windows" to "services"
+            h.extra["WS-Discovery"] == "Windows computer" -> return "Windows" to "WS-Discovery"
         }
         f["ttl"]?.toIntOrNull()?.let { t -> ttl(t)?.let { return it to "TTL $t" } }
         return null
     }
+
+    private val MAC_NAME = Regex("(?i)(^|[^a-z])(macbook|imac|mac[- ]?mini|mac[- ]?pro|mac[- ]?studio)")
+
+    /** A Mac by its name or model: "Office-MacBook-Pro", "Office-Mac-mini", model "MacBookPro18,3". */
+    fun isMacName(h: Host): Boolean = listOfNotNull(h.hostname, h.extra["Model"]).any { MAC_NAME.containsMatchIn(it) }
 
     fun ttl(t: Int): String? = when (t) {
         in 1..64 -> "Linux / Unix / Android / iOS"

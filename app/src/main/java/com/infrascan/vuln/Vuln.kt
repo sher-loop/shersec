@@ -6,6 +6,7 @@ import com.infrascan.net.Finding
 import com.infrascan.net.Host
 import com.infrascan.net.ScanRecord
 import com.infrascan.net.Severity
+import com.infrascan.net.sameDevices
 import org.json.JSONArray
 import java.io.File
 import java.text.SimpleDateFormat
@@ -229,8 +230,10 @@ object Vuln {
     data class FindingDiff(val added: List<Pair<Host, Finding>>, val removed: List<Pair<Host, Finding>>)
 
     fun diff(before: ScanRecord, after: ScanRecord): FindingDiff {
-        fun keys(r: ScanRecord) = r.hosts.flatMap { h -> h.activeFindings.map { f -> "${h.key}|${f.pluginId}|${f.port}" to (h to f) } }.toMap()
-        val b = keys(before); val a = keys(after)
+        fun keys(r: ScanRecord, id: (Host) -> String) = r.hosts.flatMap { h -> h.activeFindings.map { f -> "${id(h)}|${f.pluginId}|${f.port}" to (h to f) } }.toMap()
+        val nowAt = sameDevices(after.hosts, before.hosts).entries.associate { (ip, old) -> old.ip to ip }
+        val b = keys(before) { nowAt[it.ip] ?: "gone ${it.ip}" }
+        val a = keys(after) { it.ip }
         return FindingDiff(a.filterKeys { it !in b }.values.toList(), b.filterKeys { it !in a }.values.toList())
     }
 }

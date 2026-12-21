@@ -1,10 +1,13 @@
 package com.infrascan.data
 
 import android.content.Context
+import com.infrascan.net.Targets
 import com.infrascan.net.DiscoveryDepth
 import com.infrascan.net.Host
+import com.infrascan.net.NetworkSnapshot
 import com.infrascan.net.ScanRecord
 import com.infrascan.net.Severity
+import com.infrascan.net.sameDevices
 import com.infrascan.vuln.AdvancedConfig
 import com.infrascan.vuln.Family
 import com.infrascan.web.PasswordHash
@@ -56,6 +59,7 @@ class Store(ctx: Context) {
     private val dir = File(ctx.filesDir, "scans").apply { mkdirs() }
     private val knownFile = File(ctx.filesDir, "known.json")
     private val labelsFile = File(ctx.filesDir, "labels.json")
+    private val macsFile = File(ctx.filesDir, "macs.json")
     private val prefs = ctx.getSharedPreferences("settings", Context.MODE_PRIVATE)
 
     // ---- history ----
@@ -74,9 +78,13 @@ class Store(ctx: Context) {
 
     fun delete(id: Long) = File(dir, "$id.json").delete()
 
-    /** Newest earlier scan of the same network; with [policy], only scans run with that template. */
-    fun previous(networkKey: String, beforeId: Long, policy: String? = null): ScanRecord? =
-        list().firstOrNull { it.network.networkKey == networkKey && it.id < beforeId && (policy == null || (it.policy ?: "discovery") == policy) }
+    /** Newest earlier scan of the same network and range ([range] null = the whole network); with [policy], only scans run with that template. */
+    fun previous(networkKey: String, beforeId: Long, policy: String? = null, range: String? = null): ScanRecord? {
+        val key = Targets.key(range)
+        return list().firstOrNull {
+            it.network.networkKey == networkKey && it.id < beforeId && (policy == null || (it.policy ?: "discovery") == policy) && Targets.key(it.range) == key
+        }
+    }
 
     /** Newest scan of every network, for live-results checks after a rules update. */
     fun latestPerNetwork(): List<ScanRecord> = list().distinctBy { it.network.networkKey }
@@ -95,16 +103,24 @@ class Store(ctx: Context) {
         knownFile.writeText(o.toString())
     }
 
-    // ---- user labels ----
-    fun labels(): Map<String, String> {
+    private fun readMap(f: File): Map<String, String> = readObj(f).let { o -> o.keys().asSequence().associateWith { o.getString(it) } }
+
+    // ---- user labels: by MAC on every network, by address only on the network they were set on ----
+    fun labels(net: NetworkSnapshot?): Map<String, String> = onNetwork(readMap(labelsFile), net)
+
+    fun setLabel(net: NetworkSnapshot?, h: Host, label: String?) {
         val o = readObj(labelsFile)
-        return o.keys().asSequence().associateWith { o.getString(it) }
+        // Also what an earlier scan stored under the address, when the MAC was not known.
+        listOf(h.key, h.ip, scoped(h.ip, net)).forEach { o.remove(it) }
+        if (!label.isNullOrBlank()) o.put(if (h.key == h.ip) scoped(h.ip, net) else h.key, label.trim())
+        labelsFile.writeText(o.toString())
     }
 
-    fun setLabel(key: String, label: String?) {
-        val o = readObj(labelsFile)
-        if (label.isNullOrBlank()) o.remove(key) else o.put(key, label.trim())
-        labelsFile.writeText(o.toString())
+    // ---- MACs the user typed in for Wake-on-LAN, by host name or address ----
+    fun macs(net: NetworkSnapshot?): Map<String, String> = onNetwork(readMap(macsFile), net)
+
+    fun setMac(net: NetworkSnapshot?, device: String, mac: String) {
+        macsFile.writeText(readObj(macsFile).put(scoped(device.lowercase(), net), mac).toString())
     }
 
     // ---- settings ----
@@ -125,6 +141,22 @@ class Store(ctx: Context) {
         get() = prefs.getBoolean("terms", false)
         set(v) = prefs.edit().putBoolean("terms", v).apply()
 
+    /** Scan range chosen on a network (by its name); null = the whole network. */
+    fun range(net: NetworkSnapshot?): String? = net?.let { n -> rangesObj().optString(n.label).ifEmpty { null } }
+
+    fun setRange(net: NetworkSnapshot, text: String?) {
+        val o = rangesObj().apply { if (text == null) remove(net.label) else put(net.label, text) }
+        val recent = (listOfNotNull(text) + recentRanges.filter { it != text }).take(6)
+        prefs.edit().putString("ranges", o.toString()).putString("recentRanges", JSONArray(recent).toString()).apply()
+    }
+
+    /** Ranges used lately, newest first. */
+    val recentRanges: List<String>
+        get() = prefs.getString("recentRanges", null)
+            ?.let { s -> runCatching { JSONArray(s).let { a -> (0 until a.length()).map { a.getString(it) } } }.getOrNull() }.orEmpty()
+
+    private fun rangesObj(): JSONObject = prefs.getString("ranges", null)?.let { runCatching { JSONObject(it) }.getOrNull() } ?: JSONObject()
+
     /** Selected scan template (policy). */
     var templateId: String
         get() = prefs.getString("template", null) ?: "basic"
@@ -136,6 +168,8 @@ class Store(ctx: Context) {
             val o = prefs.getString("advanced", null)?.let { runCatching { JSONObject(it) }.getOrNull() }
                 ?: return AdvancedConfig(depth = discoveryDepth)
             val fam = o.optJSONArray("families")?.let { a -> (0 until a.length()).mapNotNull { runCatching { Family.valueOf(a.getString(it)) }.getOrNull() }.toSet() }
+                // Families added in 1.6.0 start switched on for settings saved before them.
+                ?.let { f -> if (o.optInt("famV", 1) < 2) f + Family.NETWORK + Family.WIFI else f }
             return AdvancedConfig(
                 depth = discoveryDepth,
                 families = fam ?: Family.entries.toSet(),
@@ -147,7 +181,7 @@ class Store(ctx: Context) {
         set(v) {
             discoveryDepth = v.depth
             prefs.edit().putString("advanced", JSONObject().apply {
-                put("families", JSONArray(v.families.map { it.name })); put("serviceChecks", v.serviceChecks)
+                put("families", JSONArray(v.families.map { it.name })); put("famV", 2); put("serviceChecks", v.serviceChecks)
                 put("webChecks", v.webChecks); put("credentialed", v.credentialed)
             }.toString()).apply()
         }
@@ -223,13 +257,21 @@ class Store(ctx: Context) {
         set(v) = prefs.edit().putBoolean("webBatteryAsked", v).apply()
 
     companion object {
+        private fun scoped(key: String, net: NetworkSnapshot?) = "$key@${net?.label.orEmpty()}"
+
+        /** The entries that count on [net]: its own without the "@network" ending, and those that belong to no network. */
+        internal fun onNetwork(all: Map<String, String>, net: NetworkSnapshot?): Map<String, String> {
+            val end = scoped("", net)
+            return all.filterKeys { '@' !in it } + all.filterKeys { it.endsWith(end) && it.indexOf('@') == it.length - end.length }.mapKeys { it.key.removeSuffix(end) }
+        }
+
         fun diff(now: List<Host>, before: List<Host>): ScanDiff {
-            val b = before.associateBy { it.key }
-            val n = now.associateBy { it.key }
-            val added = now.filter { it.key !in b }
-            val removed = before.filter { it.key !in n }
+            val was = sameDevices(now, before)
+            val still = was.values.mapTo(HashSet()) { it.ip }
+            val added = now.filter { it.ip !in was }
+            val removed = before.filter { it.ip !in still }
             val changes = now.mapNotNull { h ->
-                val old = b[h.key] ?: return@mapNotNull null
+                val old = was[h.ip] ?: return@mapNotNull null
                 if (!h.portsScanned && !old.portsScanned && h.openPorts.isEmpty()) return@mapNotNull null
                 val o = old.openPorts.map { it.port }.toSet()
                 val c = h.openPorts.map { it.port }.toSet()

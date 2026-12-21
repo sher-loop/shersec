@@ -22,13 +22,26 @@ object Banner {
         }
     }
 
+    /**
+     * Admin and VPN ports of firewalls and controllers that are usually HTTPS but not registered as such: SonicWall 4433,
+     * Sophos 4444, Aruba 4343, UniFi 7443/8843, Omada 8043, FortiGate SSL-VPN 10443. TLS first, then the plain probes.
+     */
+    val GEAR_TLS_PORTS = setOf(4343, 4433, 4444, 7443, 8043, 8843, 10443)
+
     fun grab(ip: String, port: Int, timeoutMs: Int = 1200): String? = runCatching {
         when (port) {
             in TLS_PORTS -> tls(ip, port, timeoutMs)
             in HTTP_PORTS -> http(ip, port, timeoutMs)
-            else -> passive(ip, port, timeoutMs) ?: if (port > 1024) http(ip, port, timeoutMs) else null
+            in GEAR_TLS_PORTS -> runCatching { tls(ip, port, timeoutMs) }.getOrNull() ?: plain(ip, port, timeoutMs)
+            else -> plain(ip, port, timeoutMs)
         }
     }.getOrNull()?.let(::clean)
+
+    private fun plain(ip: String, port: Int, timeoutMs: Int): String? =
+        passive(ip, port, timeoutMs) ?: if (port > 1024) http(ip, port, timeoutMs) else null
+
+    /** What a server that speaks first (FTP, SMTP) says within [waitMs]; null when it says nothing. */
+    fun greeting(ip: String, port: Int, waitMs: Int): String? = runCatching { passive(ip, port, waitMs) }.getOrNull()?.let(::clean)
 
     private fun clean(s: String) = s.replace(Regex("[\\x00-\\x08\\x0b-\\x1f\\x7f-\\x9f]"), "")
         .lines().map { it.trim() }.filter { it.isNotEmpty() }.joinToString(" | ").take(240).ifBlank { null }

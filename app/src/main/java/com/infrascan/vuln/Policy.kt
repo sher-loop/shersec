@@ -8,6 +8,8 @@ enum class Family(val label: String) {
     SOFTWARE("Vulnerable software (CVE)"),
     UNSUPPORTED("Unsupported software"),
     REMOTE_ACCESS("Remote access"),
+    NETWORK("Firewalls, switches & access points"),
+    WIFI("Wi-Fi security"),
     WINDOWS("Windows & SMB"),
     SSH("SSH"),
     TLS("SSL / TLS"),
@@ -66,15 +68,22 @@ object Templates {
     private val TLS_PORTS = listOf(443, 465, 563, 636, 853, 989, 990, 992, 993, 995, 1443, 3389, 4433, 4443, 5001, 5061, 5986, 6443, 8443, 8883, 9443, 10443)
     private val WEB_PORTS = listOf(80, 81, 443, 591, 3000, 5000, 5001, 7001, 8000, 8008, 8080, 8081, 8088, 8443, 8888, 9000, 9090, 9443, 10000)
     private val SMB_PORTS = listOf(135, 137, 139, 445)
+    /** Admin, VPN and management ports of firewalls, routers, switches and access points. */
+    private val GEAR_PORTS = listOf(
+        22, 23, 80, 81, 264, 443, 541, 830, 1723, 2000, 2323, 4343, 4433, 4443, 4444, 4786, 5000, 7547, 8000, 8008, 8043,
+        8080, 8081, 8088, 8181, 8291, 8443, 8728, 8729, 8843, 8880, 8888, 9090, 9443, 10000, 10443, 18264,
+    )
+    /** The radio checks stay out of the quick scans: they only describe the Wi-Fi around the phone. */
+    private val NO_RADIO = ALL - Family.LOCAL - Family.WIFI
 
     val DISCOVERY = ScanTemplate(
         "discovery", "Host discovery", "Find live hosts, names and vendors. No port scan and no active checks; only what devices announce (UPnP, mDNS, NetBIOS) is rated.",
-        ports = emptyList(), families = ALL - Family.LOCAL, serviceChecks = false,
+        ports = emptyList(), families = NO_RADIO, serviceChecks = false,
     )
     val BASIC = ScanTemplate(
         "basic", "Basic network scan",
         "nmap top 100 ports on every host, service and version detection, CVE matching and safe configuration checks.",
-        ports = DiscoveryDepth.TOP100.ports(), families = ALL - Family.LOCAL, webChecks = true,
+        ports = DiscoveryDepth.TOP100.ports(), families = NO_RADIO, webChecks = true,
     )
     val ADVANCED = ScanTemplate(
         "advanced", "Advanced scan", "Your own port depth, check families, web checks and credentials (set in Settings).",
@@ -86,11 +95,24 @@ object Templates {
         ports = DiscoveryDepth.TOP1000.ports(), families = ALL, webChecks = true, credentialed = true,
     )
 
+    val GEAR = ScanTemplate(
+        "x-gear", "Firewalls, switches & access points",
+        "Finds firewalls, routers, switches and access points and checks their admin pages, Telnet, SNMP, Smart Install, " +
+            "VPN portals with known exploited flaws, and the Wi-Fi security around you.",
+        ports = GEAR_PORTS,
+        families = setOf(
+            Family.NETWORK, Family.WIFI, Family.REMOTE_ACCESS, Family.SSH, Family.TLS, Family.WEB,
+            Family.SOFTWARE, Family.UNSUPPORTED, Family.SERVICES, Family.IOT,
+        ),
+        webChecks = true, exposure = true,
+    )
+
     val EXPOSURE = listOf(
+        GEAR,
         ScanTemplate(
             "x-kev", "Known exploited (CISA KEV)",
             "Top 1000 ports. Reports only CVEs that CISA lists as exploited in the wild.",
-            ports = TopPorts.top(1000), families = setOf(Family.SOFTWARE, Family.UNSUPPORTED, Family.WINDOWS),
+            ports = TopPorts.top(1000), families = setOf(Family.SOFTWARE, Family.UNSUPPORTED, Family.WINDOWS, Family.NETWORK),
             webChecks = true, kevOnly = true, exposure = true,
         ),
         ScanTemplate(
@@ -132,7 +154,18 @@ object Templates {
         ),
     )
 
-    val ALL_TEMPLATES: List<ScanTemplate> = listOf(DISCOVERY, BASIC, ADVANCED, FULL) + EXPOSURE
+    /** Everything the other templates look at: the full audit plus the ports of every exposure check. */
+    val ALL_IN_ONE = ScanTemplate(
+        "all", "All-in-one scan",
+        "Everything in one run: host discovery, ports, known vulnerabilities, web servers, TLS, Windows shares, databases, IoT, " +
+            "network gear, Wi-Fi and remote access.",
+        ports = (FULL.ports.orEmpty() + EXPOSURE.flatMap { it.ports.orEmpty() }).distinct().sorted(),
+        families = ALL, webChecks = true, credentialed = true,
+    )
+
+    val SCANS: List<ScanTemplate> = listOf(ALL_IN_ONE, DISCOVERY, BASIC, ADVANCED, FULL)
+
+    val ALL_TEMPLATES: List<ScanTemplate> = SCANS + EXPOSURE
 
     fun byId(id: String?): ScanTemplate = ALL_TEMPLATES.firstOrNull { it.id == id } ?: BASIC
 

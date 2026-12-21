@@ -180,6 +180,9 @@ data class PortStats(
 
 enum class DeviceType(val label: String, val glyph: String, val plural: String) {
     ROUTER("Router / Gateway", "◈", "Routers"),
+    FIREWALL("Firewall / VPN", "▩", "Firewalls"),
+    SWITCH("Switch", "≡", "Switches"),
+    ACCESS_POINT("Access point", "◬", "Access points"),
     SELF("This device", "◉", "This phone"),
     PHONE("Phone / Tablet", "▯", "Phones"),
     COMPUTER("Computer", "▭", "Computers"),
@@ -189,7 +192,7 @@ enum class DeviceType(val label: String, val glyph: String, val plural: String) 
     CAMERA("Camera", "◎", "Cameras"),
     IOT("IoT device", "◇", "IoT"),
     NAS("NAS / Storage", "▥", "Storage"),
-    UNKNOWN("Unknown", "○", "Unknown");
+    UNKNOWN("Unidentified", "○", "Other");
 
     /** Filter group: the scanning phone counts as a phone. */
     val group: DeviceType get() = if (this == SELF) PHONE else this
@@ -225,8 +228,17 @@ data class Host(
 
     val displayName: String get() = hostname ?: vendor ?: ip
 
-    /** Name for the first line of a host row; null when the device announced no name. */
+    /** The user's label or the hostname; null when the device announced no name. */
     fun title(label: String?): String? = label?.takeIf { it.isNotBlank() } ?: hostname
+
+    /** Name for the first line of a host row: the label, the hostname, or what it looks like ("Samsung phone"). */
+    fun nameOrKind(label: String?): String = title(label) ?: DeviceNames.describe(this)
+
+    /** Ports known to be open, also the few that discovery touches when no port scan was run. */
+    val seenPorts: Set<Int>
+        get() = openPorts.mapTo(LinkedHashSet()) { it.port }.apply {
+            extra[ANSWERED_ON]?.split(Regex("\\D+"))?.forEach { p -> p.toIntOrNull()?.let { add(it) } }
+        }
 
     /** Worst active severity as a sortable number (-1 = none). */
     val riskRank: Int get() = worstSeverity?.ordinal ?: -1
@@ -255,6 +267,8 @@ data class Host(
     }
 
     companion object {
+        const val ANSWERED_ON = "Answered on"
+
         fun fromJson(o: JSONObject): Host {
             val ports = o.optJSONArray("openPorts") ?: JSONArray()
             val finds = o.optJSONArray("findings") ?: JSONArray()
@@ -299,6 +313,9 @@ data class NetworkSnapshot(
     val mode: String? = null,
 ) {
     val cidr: String? get() = localIp?.let { "${Subnet.networkOf(it, prefix)}/$prefix" }
+
+    /** Name to show for this network: the Wi-Fi name, the sharing mode, or the subnet when Android hides the name. */
+    val label: String get() = mode?.let { "$it · this phone" } ?: ssid ?: cidr ?: "Network"
 
     /**
      * Identifies "the same network" between scans for diffing. A phone hotspot gets a new random
@@ -359,15 +376,24 @@ data class ScanRecord(
     /** Rule pack version the findings were last evaluated with ("live results"). */
     val rulesVersion: String? = null,
     val evaluatedAt: Long? = null,
+    /** The range that was scanned, as typed ("10.20.0.0-10.20.1.254"); null = the network the phone was on. */
+    val range: String? = null,
+    /** What the phone's Wi-Fi radio heard during the scan; null when the scan type has no Wi-Fi checks. */
+    val wifi: WifiAudit? = null,
 ) {
     /** When the scan completed (start + duration); null for records saved without a duration. */
     val finishedAt: Long? get() = if (durationMs > 0) startedAt + durationMs else null
+
+    /** What was scanned: the range typed in, else the network's subnet. */
+    val scope: String? get() = range ?: network.cidr
 
     fun toJson() = JSONObject().apply {
         put("id", id); put("startedAt", startedAt); put("durationMs", durationMs)
         finishedAt?.let { put("finishedAt", it) }
         put("network", network.toJson())
         policy?.let { put("policy", it) }; rulesVersion?.let { put("rulesVersion", it) }; evaluatedAt?.let { put("evaluatedAt", it) }
+        range?.let { put("range", it) }
+        wifi?.let { put("wifi", it.toJson()) }
         put("hosts", JSONArray().apply { hosts.forEach { put(it.toJson()) } })
     }
 
@@ -381,6 +407,8 @@ data class ScanRecord(
                 policy = o.optString("policy").ifEmpty { null },
                 rulesVersion = o.optString("rulesVersion").ifEmpty { null },
                 evaluatedAt = if (o.has("evaluatedAt")) o.getLong("evaluatedAt") else null,
+                range = o.optString("range").ifEmpty { null },
+                wifi = o.optJSONObject("wifi")?.let { runCatching { WifiAudit.fromJson(it) }.getOrNull() },
             )
         }
     }
@@ -407,6 +435,9 @@ object Subnet {
         val size = 1 shl (32 - p)
         return (1 until size - 1).map { fromInt(net + it) }
     }
+
+    /** The block [hosts] covers: the network itself, or the /22 around our address on a larger one. */
+    fun scanned(ip: String, prefix: Int): String = prefix.coerceIn(22, 30).let { p -> "${networkOf(ip, p)}/$p" }
 
     fun isValidIp(s: String): Boolean {
         val parts = s.trim().split('.')

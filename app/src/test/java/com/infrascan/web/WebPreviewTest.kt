@@ -47,7 +47,7 @@ class WebPreviewTest {
 
 private class DemoBackend(private val theme: String) : WebBackend {
     override val appName = "SherSec"
-    override val appVersion = "1.3.1"
+    override val appVersion = "1.7.0"
     private val now = System.currentTimeMillis()
     private val net = NetworkSnapshot("HomeLab-5G", "02:00:00:aa:bb:01", "192.168.1.10", 24, "192.168.1.1", listOf("192.168.1.1"),
         -54, 866, 5220, "WPA2-PSK", true)
@@ -150,19 +150,22 @@ private class DemoBackend(private val theme: String) : WebBackend {
 
     private val day = 86_400_000L
     @Volatile private var records = listOf(
-        ScanRecord(now - 3_600_000, now - 3_600_000, 161_000, net, hosts, "full"),
+        ScanRecord(now - 3_600_000, now - 3_600_000, 161_000, net, hosts, "all"),
         ScanRecord(now - day - 4_000_000, now - day - 4_000_000, 112_000, net, hosts.take(11).map { if (it.ip == "192.168.1.40") it.copy(findings = listOf(smb1)) else it }, "basic"),
+        ScanRecord(now - 2 * day, now - 2 * day, 14_000, net.copy(ssid = "Guest-WiFi", bssid = "02:00:00:aa:bb:02", localIp = "10.20.0.7", gateway = "10.20.0.1"), listOf(
+            Host("10.20.0.1", vendor = "TP-LINK TECHNOLOGIES CO.,LTD.", type = DeviceType.ROUTER, isGateway = true), Host("10.20.0.7", hostname = "redmi-note", type = DeviceType.SELF, isSelf = true),
+            Host("10.20.0.21", vendor = "Samsung Electronics Co.,Ltd", type = DeviceType.PHONE), Host("10.20.0.34")), "discovery", range = "10.20.0.0/23"),
         ScanRecord(now - 3 * day, now - 3 * day, 364_000, net, hosts.take(9).map { it.copy(findings = it.findings.filter { f -> f.family in setOf("WINDOWS", "REMOTE_ACCESS") }) }, "x-smb"),
     )
     private val diff = ScanDiff(listOf(hosts[14]), listOf(Host("192.168.1.33", vendor = "Amazon", type = DeviceType.IOT)),
         listOf(hosts[5] to "+3389/tcp"))
-    @Volatile private var liveScan = LiveScan(id = records[0].id, finishedAt = records[0].finishedAt, saved = true, templateId = "full", network = net, diff = diff)
+    @Volatile private var liveScan = LiveScan(id = records[0].id, finishedAt = records[0].finishedAt, saved = true, templateId = "all", network = net, diff = diff)
 
     override fun network() = net
     override fun live() = liveScan
     override fun records() = records
     override fun record(id: Long) = records.firstOrNull { it.id == id }
-    override fun labels() = labels
+    override fun labels(net: NetworkSnapshot?) = labels
     override fun known(networkKey: String) = setOf(hosts[0].key, hosts[5].key, hosts[7].key)
     override fun palette(): Palette = Palettes.app(theme)
     override fun stopScan() { liveScan = liveScan.copy(running = false, phase = "Stopped") }
@@ -170,10 +173,10 @@ private class DemoBackend(private val theme: String) : WebBackend {
         if (f == ExportFormat.PDF) "PDF needs Android".toByteArray()
         else Report.render(r, f, labels, ReportOptions(org = "Home lab", author = "SherSec preview", theme = "classic"))
 
-    override fun startScan(templateId: String): String? {
+    override fun startScan(templateId: String, range: String?): String? {
         if (liveScan.running) return "A scan is already running"
         val start = System.currentTimeMillis()
-        liveScan = LiveScan(id = start, running = true, progress = 0f, phase = "Discovering hosts", templateId = templateId, network = net, source = "web")
+        liveScan = LiveScan(id = start, running = true, progress = 0f, phase = "Discovering hosts", templateId = templateId, network = net, source = "web", range = range)
         thread(isDaemon = true) {
             val steps = 40
             for (i in 1..steps) {
@@ -187,7 +190,7 @@ private class DemoBackend(private val theme: String) : WebBackend {
                 }
                 liveScan = liveScan.copy(progress = i / steps.toFloat(), phase = phase, hosts = found.associateBy { it.ip })
             }
-            val rec = ScanRecord(start, start, System.currentTimeMillis() - start, net, hosts, templateId)
+            val rec = ScanRecord(start, start, System.currentTimeMillis() - start, net, hosts, templateId, range = range)
             records = listOf(rec) + records
             liveScan = liveScan.copy(running = false, progress = 1f, phase = "Done", finishedAt = rec.finishedAt, saved = true)
         }

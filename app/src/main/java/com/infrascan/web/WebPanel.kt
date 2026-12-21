@@ -163,12 +163,12 @@ class AndroidBackend(private val ctx: Context) : WebBackend {
         return Vuln.reevaluate(r, t).also { store.save(it) }
     }
 
-    override fun labels(): Map<String, String> = store.labels()
+    override fun labels(net: NetworkSnapshot?): Map<String, String> = store.labels(net)
     override fun known(networkKey: String): Set<String> = store.known(networkKey)
     override fun palette(): Palette = Palettes.app(store.themeId)
-    override fun startScan(templateId: String): String? = runBlocking { ScanHub.start(ctx, templateId, "web") }
+    override fun startScan(templateId: String, range: String?): String? = runBlocking { ScanHub.start(ctx, templateId, "web", range) }
     override fun stopScan() = ScanHub.stop()
-    override fun export(r: ScanRecord, f: ExportFormat): ByteArray = Report.render(r, f, store.labels(), store.reportOptions)
+    override fun export(r: ScanRecord, f: ExportFormat): ByteArray = Report.render(r, f, store.labels(r.network), store.reportOptions)
 }
 
 /**

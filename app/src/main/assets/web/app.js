@@ -13,7 +13,7 @@
     ['vulns', 'Vulnerabilities', 'shield'],
     ['scans', 'Scan log', 'clock'],
     ['map', 'Network map', 'map'],
-    ['settings', 'Settings', 'sliders'],
+    ['settings', 'Settings', 'gear'],
   ];
   const VIEWS = NAV.map(n => n[0]);
   let ICONS = { menu: 'M4 6.5h16 M4 12h16 M4 17.5h16', close: 'M6 6l12 12 M18 6L6 18' };
@@ -27,11 +27,11 @@
   const S = {
     authed: false, online: true, starting: false,
     meta: null, state: null, stateAt: 0, scans: [], detail: null, detailText: '', detailAt: 0,
-    current: 'live', view: 'dashboard', drawer: null, factsOpen: false, policy: '',
+    current: 'live', view: 'dashboard', drawer: null, factsOpen: false, policy: '', range: '', rangeInfo: null,
     dev: { q: '', type: 'ALL', sort: store.get('sort') || 'ip' },
     vul: { q: '', sev: new Set(SEVS), kev: false, hidden: false, open: new Set() },
     map: { type: 'ALL' },
-    scansQ: '',
+    log: { q: '', net: '', type: '' },
   };
   const $ = id => document.getElementById(id);
   const root = document.documentElement;
@@ -235,7 +235,10 @@
     const st = S.state ? Object.assign({}, S.state, { time: 0 }) : null;
     return JSON.stringify([S.view, st, S.scans.length, S.scans[0] && S.scans[0].id, S.detailText.length, S.detail && S.detail.id, S.online]);
   }
+  // A redraw closes an open drop-down list, so live updates wait until a choice is made (10 s at most).
+  let choosing = 0;
   function renderIfChanged() {
+    if (Date.now() - choosing < 10000) return;
     const sig = signature();
     if (sig !== lastSig) render();
     else renderNav();
@@ -318,6 +321,8 @@
     ICONS = Object.assign({}, ICONS, r.data.icons || {});
     TYPES = r.data.types || {};
     S.policy = pickPolicy();
+    S.range = store.get('range') || '';
+    if (S.range.trim()) checkRange();
     await refreshState();
     applyPalette(pickPalette());
     S.authed = true;
@@ -372,7 +377,8 @@
   const exportUrl = (id, f, inline) => `/api/scans/${encodeURIComponent(id)}/export?format=${f}${inline ? '&inline=1' : ''}`;
   const devicesUrl = (id, f) => `/api/scans/${encodeURIComponent(id)}/devices?format=${f}`;
   const typeOf = t => TYPES[t] || { label: t, plural: t, group: t, icon: ICONS.devices };
-  const nameOf = h => h.title || h.vendor || 'Unknown device';
+  // What the device is called, or what it looks like ("Samsung phone") when it has no name.
+  const nameOf = h => h.name || h.title || h.ip;
   function groupCounts(list) {
     const m = new Map();
     list.forEach(h => m.set(h.group, (m.get(h.group) || 0) + 1));
@@ -387,7 +393,7 @@
     else a.sort(ipc);
     return a;
   }
-  const hostText = h => [h.ip, h.title, h.hostname, h.mac, h.vendor, h.os, h.typeLabel,
+  const hostText = h => [h.ip, h.name, h.hostname, h.mac, h.vendor, h.os, h.typeLabel,
     ...h.openPorts.map(p => `${p.port} ${p.service} ${p.product || ''}`)].join(' ').toLowerCase();
   const issueText = i => [i.title, i.key, i.familyLabel, ...(i.cves || []), ...i.items.map(x => `${x.ip} ${x.name}`)].join(' ').toLowerCase();
   function issueKeyFor(f, h) {
@@ -451,12 +457,24 @@
     const added = new Set((S.detail && S.detail.diff && S.detail.diff.added) || []);
     return el('div', { class: 'grow' },
       el('div', { class: 'row-flex' },
-        el('span', { class: 'name ellipsis' + (h.title || h.vendor ? '' : ' unknown') }, nameOf(h)),
+        el('span', { class: 'name ellipsis' + (h.title ? '' : ' unknown') }, nameOf(h)),
         h.gateway && tag('Gateway', 'acc'), h.self && tag('This phone', 'acc'), added.has(h.ip) && tag('New', 'ok')),
       el('div', { class: 'ip' }, h.ip, h.latencyMs != null && el('span', { class: 'dim' }, `  ·  ${h.latencyMs} ms`)));
   }
   function evidence(t) {
     return el('div', { class: 'evidence' }, el('div', { class: 'eh' }, icon('lens'), 'EVIDENCE'), t);
+  }
+  // A "click to open in the browser" link for a web service, or null if the port is not a web port.
+  const WEB_PORTS = new Set([80, 81, 443, 591, 2080, 2443, 4343, 4433, 4444, 7443, 8000, 8008, 8043, 8080, 8081, 8088, 8181, 8443, 8843, 8880, 8888, 9000, 9080, 9090, 9443, 10000, 10443]);
+  const TLS_PORTS = new Set([443, 4343, 4433, 4444, 7443, 8043, 8443, 8843, 9443, 10443]);
+  function openLinkFor(ip, port, service, banner, facts) {
+    if (port == null) return null;
+    const isWeb = WEB_PORTS.has(port) || (service && service.includes('http')) || (banner && banner.startsWith('TLS:'));
+    if (!isWeb) return null;
+    const https = TLS_PORTS.has(port) || (service && service.includes('https')) || (banner && banner.startsWith('TLS:'));
+    const path = (facts && (facts['gear.' + port + '.path'] || facts['http.' + port + '.landing'])) || '/';
+    const url = (https ? 'https' : 'http') + '://' + ip + ':' + port + path;
+    return el('a', { class: 'btn sm', href: url, target: '_blank', rel: 'noopener' }, icon('globe'), 'Open');
   }
   // Two groups: the full report, and the device list (IP, hostname, MAC, vendor, OS, ports...).
   function exportButtons(id) {
@@ -477,7 +495,7 @@
   // ---------- dashboard ----------
   function viewDashboard() {
     const d = S.detail, st = S.state;
-    const sub = d ? `${d.network}${d.cidr ? ' · ' + d.cidr : ''}` : (st && st.network ? st.network.label : 'No network');
+    const sub = d ? `${d.network}${scopeOf(d) ? ' · ' + scopeOf(d) : ''}` : (st && st.network ? st.network.label : 'No network');
     const out = [pageHead('Dashboard', sub, d && exportButtons(exportId()))];
     if (S.current !== 'live' && d) out.push(viewingBanner(d));
     out.push(liveCard());
@@ -491,6 +509,7 @@
       el('div', { class: 'span-5' }, typeBreakdown()),
       el('div', { class: 'span-7' }, exposed()),
       el('div', { class: 'span-5' }, recentScans())));
+    out.push(wifiCard(d));
     out.push(diffCard(d));
     return out;
   }
@@ -500,6 +519,40 @@
       el('div', { class: 'grow' }, el('b', { class: 'strong' }, 'Viewing a saved scan'),
         el('div', { class: 'dim small' }, `Started ${fmtDT(d.startedAt)} · completed ${fmtDT(d.finishedAt)}`)),
       el('button', { class: 'btn sm', type: 'button', onclick: () => openScan('live') }, 'Back to latest'));
+  }
+  // A select that filters a list; options are [value, label, count], and '' stands for all.
+  function filterSelect(id, name, all, options, value, on) {
+    return el('select', { class: 'select', id, 'aria-label': name, onchange: e => { on(e.target.value); render(); } },
+      el('option', { value: '', selected: !value }, all),
+      options.map(([v, label, n]) => el('option', { value: v, selected: v === value }, `${label} (${n})`)));
+  }
+  // What a scan covered: the range typed in, else the subnet.
+  const scopeOf = d => d.range || d.cidr;
+  // Scan range: empty means the network the phone is on. The phone checks what is typed, with the same rules as a scan.
+  let rangeTimer = 0;
+  function rangeInput(net) {
+    return el('label', { class: 'input range' + (rangeRefused() ? ' bad' : '') }, icon('subnet'),
+      el('input', {
+        id: 'range', type: 'text', value: S.range, autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Scan range',
+        placeholder: net && net.scanned ? `This network · ${net.scanned}` : 'This network',
+        oninput: e => { S.range = e.target.value; store.set('range', S.range); clearTimeout(rangeTimer); rangeTimer = setTimeout(checkRange, 300); },
+      }));
+  }
+  const rangeRefused = () => !!(S.range.trim() && S.rangeInfo && S.rangeInfo.ok === false);
+  function rangeNote(net) {
+    const i = S.rangeInfo, n = x => Number(x).toLocaleString('en-US');
+    if (!S.range.trim()) return net && net.scannedCount ? el('div', { class: 'dim small' }, `${n(net.scannedCount)} addresses`) : null;
+    if (!i) return null;
+    return i.ok ? el('div', { class: 'dim small' }, `${n(i.count)} addresses${i.plain ? '' : ' · ' + i.span}`)
+      : el('div', { class: 'small range-err' }, i.error);
+  }
+  async function checkRange() {
+    const q = S.range.trim();
+    if (!q) { S.rangeInfo = null; render(); return; }
+    try {
+      const r = await api('/api/range?q=' + encodeURIComponent(q));
+      if (S.range.trim() === q) { S.rangeInfo = r.ok ? r.data : null; render(); }
+    } catch (_) { /* checked again when the scan starts */ }
   }
   function policySelect() {
     const tpls = (S.meta && S.meta.templates) || [];
@@ -526,6 +579,7 @@
           w('Started', fmtDT(l.startedAt)),
           w('Elapsed', el('span', { 'data-since': l.startedAt }, fmtDur(serverNow() - l.startedAt))),
           w('Policy', l.templateName || '—'),
+          l.range && w('Range', l.range),
           w('Devices found', String(l.hosts)))),
       { right: tag(l.source === 'web' ? 'Started from web' : 'Started on phone', 'acc') });
     }
@@ -536,16 +590,18 @@
     return card(last ? 'Scanner' : 'Start a scan', 'scan', el('div', { class: 'live' },
       el('div', { class: 'stack-sm' },
         el('div', { class: 'row-flex' }, el('span', { class: 'dot' + (S.online && net ? '' : ' off') }),
-          el('b', { class: 'strong' }, !S.online ? 'Phone unreachable' : net ? 'Ready to scan' : 'Phone is not on a network'),
-          net && el('span', { class: 'dim small ellipsis' }, `${net.label}${net.cidr ? ' · ' + net.cidr : ''}`)),
+          el('b', { class: 'strong ellipsis' }, !S.online ? 'Phone unreachable' : net ? net.label : 'Phone is not on a network'),
+          net && net.cidr && net.cidr !== net.label && el('span', { class: 'dim small nowrap' }, net.cidr)),
         tpl && el('div', { class: 'dim small' }, tpl.description)),
-      el('div', { class: 'scan-ctl' }, policySelect(),
-        el('button', { class: 'btn primary', type: 'button', onclick: startScan, disabled: S.starting || !S.online || !net }, icon('play'), S.starting ? 'Starting…' : 'Start scan')),
+      el('div', { class: 'scan-ctl' }, rangeInput(net), policySelect(),
+        el('button', { class: 'btn primary', type: 'button', onclick: startScan, disabled: S.starting || !S.online || !net || rangeRefused() }, icon('play'), S.starting ? 'Starting…' : 'Start scan'),
+        el('div', { class: 'range-note' }, rangeNote(net))),
       last && el('div', { class: 'when' },
         w(S.current === 'live' ? 'Last scan started' : 'Started', fmtDT(last.startedAt)),
         w('Completed', fmtDT(last.finishedAt)),
         w('Duration', fmtDur(last.durationMs)),
-        w('Policy', last.policyName))));
+        w('Policy', last.policyName),
+        last.range && w('Range', last.range))));
   }
   function statsRow(d) {
     const c = d.counts || {};
@@ -598,6 +654,26 @@
         countsMini(r.counts))))
       : empty('clock', 'NO SAVED SCANS', 'Finished scans are saved on the phone.'),
     { flush: true, right: el('a', { href: '#/scans', class: 'small' }, 'Scan log') });
+  }
+  function wifiCard(d) {
+    const w = d.wifi;
+    if (!w) return null;
+    const nets = w.networks || [];
+    const cur = nets.find(n => n.connected);
+    const own = nets.filter(n => (w.ssid ? n.ssid === w.ssid : n.connected));
+    const fs = (w.findings || []).filter(f => !f.suppressed);
+    const head = el('div', { class: 'item' },
+      el('span', { class: 'strong ellipsis' }, [w.ssid || 'Wi-Fi', cur && cur.security].filter(Boolean).join(' · ')),
+      el('span', { class: 'dim small grow' }, nets.length
+        ? `${plural(own.length, 'access point')} · ${plural(nets.length, 'network')} heard`
+        : 'No Wi-Fi scan list from Android'));
+    const rows = fs.map(f => el('div', { class: 'item' }, sevBadge(f.severity),
+      el('div', { class: 'grow' },
+        el('div', { class: 'strong' }, f.title),
+        f.evidence && el('div', { class: 'dim small mono ellipsis' }, f.evidence),
+        f.solution && el('div', { class: 'mid small' }, 'Fix: ' + f.solution))));
+    return card('Wi-Fi', 'wifi', el('div', { class: 'list' }, head,
+      rows.length ? rows : (nets.length ? el('div', { class: 'item dim small' }, 'No Wi-Fi issues found.') : null)), { flush: true });
   }
   function diffCard(d) {
     const df = d.diff;
@@ -702,6 +778,7 @@
           icon('right')),
         it.title !== i.title && el('div', { class: 'mid small' }, it.title),
         it.evidence && evidence(it.evidence),
+        openLinkFor(it.ip, it.port),
         it.suppressed && el('div', { class: 'dim small' }, it.suppressed))))),
       i.cveDetails && i.cveDetails.length > 0 && block(`CVEs · ${i.cveDetails.length}`, cveTable(i.cveDetails)),
       i.seeAlso && i.seeAlso.length > 0 && block('See also', el('div', { class: 'stack-sm' }, i.seeAlso.map(u => {
@@ -727,32 +804,45 @@
 
   // ---------- scan log ----------
   function viewScans() {
-    const q = S.scansQ.trim().toLowerCase();
-    const text = r => [r.network, r.cidr, r.policyName, fmtDT(r.startedAt), dayLabel(r.startedAt)].join(' ').toLowerCase();
-    const list = S.scans.filter(r => !q || text(r).includes(q));
+    const f = S.log, q = f.q.trim().toLowerCase();
+    const text = r => [r.network, r.cidr, r.range, r.policyName, fmtDT(r.startedAt), dayLabel(r.startedAt)].join(' ').toLowerCase();
+    const count = (list, key, label) => {
+      const m = new Map();
+      list.forEach(r => { const o = m.get(r[key]) || [r[key], r[label], 0]; o[2]++; m.set(r[key], o); });
+      return [...m.values()].sort((a, b) => b[2] - a[2] || String(a[1]).localeCompare(String(b[1])));
+    };
+    const onNet = r => !f.net || r.network === f.net, ofType = r => !f.type || r.policy === f.type;
+    // A network or scan type that has no scans left in the log no longer filters anything.
+    if (!S.scans.some(onNet)) f.net = '';
+    if (!S.scans.some(r => onNet(r) && ofType(r))) f.type = '';
+    // Each filter offers what the other one leaves.
+    const networks = count(S.scans.filter(ofType), 'network', 'network'), types = count(S.scans.filter(onNet), 'policy', 'policyName');
+    const list = S.scans.filter(r => onNet(r) && ofType(r) && (!q || text(r).includes(q)));
     const l = S.state && S.state.scan;
     const totalMs = S.scans.reduce((a, r) => a + (r.durationMs || 0), 0);
-    const nets = new Set(S.scans.map(r => r.cidr || r.network)).size;
     const days = new Map();
     list.forEach(r => { const k = dayLabel(r.startedAt); if (!days.has(k)) days.set(k, []); days.get(k).push(r); });
     return [
       pageHead('Scan log', 'Every saved scan with the time it started and completed'),
       el('div', { class: 'stats' },
-        stat('Scans', S.scans.length), stat('Networks', nets),
+        stat('Scans', S.scans.length), stat('Networks', new Set(S.scans.map(r => r.network)).size),
         stat('Last scan', S.scans[0] ? ago(S.scans[0].finishedAt || S.scans[0].startedAt) : '—'),
         stat('Total scan time', fmtDur(totalMs))),
       l && l.running && runningCard(l),
-      searchBox('scan-q', 'Search network, policy or date', S.scansQ, v => { S.scansQ = v; render(); }),
+      S.scans.length > 0 && el('div', { class: 'row-flex wrap' },
+        searchBox('scan-q', 'Search network, scan type or date', f.q, v => { f.q = v; render(); }),
+        filterSelect('scan-net', 'Network', 'All networks', networks, f.net, v => { f.net = v; }),
+        filterSelect('scan-type', 'Scan type', 'All scan types', types, f.type, v => { f.type = v; })),
       list.length > 0
         ? [...days].map(([day, rs]) => [el('div', { class: 'day' }, day), rs.map(scanCard)])
-        : card(null, null, empty('clock', S.scans.length ? 'NO MATCHES' : 'NO SAVED SCANS', S.scans.length ? 'Nothing matches the search.' : 'Finished scans appear here.')),
+        : card(null, null, empty('clock', S.scans.length ? 'NO MATCHES' : 'NO SAVED SCANS', S.scans.length ? 'No saved scan matches the filters.' : 'Finished scans appear here.')),
     ];
   }
   function runningCard(l) {
     const pct = Math.round((l.progress || 0) * 100);
     return el('section', { class: 'card scan cur' },
       el('div', { class: 'grow' }, el('div', { class: 'row-flex' }, el('span', { class: 'dot run' }), el('h3', null, 'Scan in progress'), tag(pct + '%', 'acc')),
-        el('div', { class: 'dim small' }, [l.templateName, plural(l.hosts, 'device') + ' so far', l.phase].filter(Boolean).join(' · '))),
+        el('div', { class: 'dim small' }, [l.templateName, l.range, plural(l.hosts, 'device') + ' so far', l.phase].filter(Boolean).join(' · '))),
       el('div'),
       el('div', { class: 'when times' }, w('Started', fmtDT(l.startedAt)), w('Completed', 'Running…'),
         w('Elapsed', el('span', { 'data-since': l.startedAt }, fmtDur(serverNow() - l.startedAt)))),
@@ -763,9 +853,10 @@
     const cur = S.detail && !S.detail.live && S.detail.id === r.id;
     return el('section', { class: 'card scan' + (cur ? ' cur' : '') },
       el('div', { class: 'grow' },
-        el('div', { class: 'row-flex' }, icon('wifi'), el('h3', { class: 'ellipsis' }, r.network), cur && tag('Viewing', 'acc'),
+        el('div', { class: 'row-flex wrap' }, el('div', { class: 'row-flex' }, icon('wifi'), el('h3', { class: 'ellipsis' }, r.network)),
+          tag(r.policyName, 'acc'), cur && tag('Viewing', 'ok'),
           r.stale && el('span', { class: 'tag', title: 'Rated with older vulnerability rules; it is re-rated when opened' }, 'Older rules')),
-        el('div', { class: 'dim small' }, [r.cidr, r.policyName, plural(r.hosts, 'device'), plural(r.ports, 'open port'), r.kev ? `${r.kev} known-exploited` : null].filter(Boolean).join(' · '))),
+        el('div', { class: 'dim small' }, [r.range || (r.cidr !== r.network && r.cidr), plural(r.hosts, 'device'), plural(r.ports, 'open port'), r.kev ? `${r.kev} known-exploited` : null].filter(Boolean).join(' · '))),
       countsMini(r.counts),
       el('div', { class: 'when times' }, w('Started', fmtDT(r.startedAt)), w('Completed', fmtDT(r.finishedAt)), w('Duration', fmtDur(r.durationMs))),
       el('div', { class: 'acts' },
@@ -781,7 +872,7 @@
     const shown = all.filter(h => S.map.type === 'ALL' || h.group === S.map.type || h.gateway);
     const d = S.detail;
     return [
-      pageHead('Network map', d ? `${d.network}${d.cidr ? ' · ' + d.cidr : ''} · ${plural(shown.length, 'device')} shown` : 'No scan loaded'),
+      pageHead('Network map', d ? `${d.network}${scopeOf(d) ? ' · ' + scopeOf(d) : ''} · ${plural(shown.length, 'device')} shown` : 'No scan loaded'),
       el('div', { class: 'chips' },
         chip('All', 'filter', all.length, S.map.type === 'ALL', () => { S.map.type = 'ALL'; render(); }),
         groups.map(([g, n]) => chip(typeOf(g).plural, typeOf(g).icon, n, S.map.type === g, () => { S.map.type = S.map.type === g ? 'ALL' : g; render(); }))),
@@ -922,20 +1013,23 @@
       el('thead', null, el('tr', null, el('th', null, 'Port'), el('th', null, 'Service'), el('th', null, 'Product / banner'))),
       el('tbody', null, h.openPorts.map(p => el('tr', null,
         el('td', { class: 'mono strong' }, String(p.port)),
-        el('td', null, p.service),
+        el('td', null, p.service, openLinkFor(h.ip, p.port, p.service, p.banner, h.facts)),
         el('td', { class: 'small' }, p.product || '', p.banner && el('div', { class: 'mono tiny dim pre wrap-any' }, p.banner.replace(/ \| /g, '\n')))))));
   }
   function findingCard(f, h) {
     const meta = [f.port != null ? 'port ' + f.port : null, f.priority != null ? 'Priority ' + p1(f.priority) : null,
       f.cvss != null ? 'CVSS ' + p1(f.cvss) : null, f.suppressed || null].filter(Boolean).join(' · ');
     const key = issueKeyFor(f, h);
+    const op = (h.openPorts || []).find(p => p.port === f.port) || {};
     return el('div', { class: 'aff' + (f.active ? '' : ' inactive') },
       el('div', { class: 'row-flex' }, sevBadge(f.severity), el('div', { class: 'grow strong' }, f.title), f.kev && tag('KEV', 'kev'), f.confirmed === false && tag('Ver-only')),
       meta && el('div', { class: 'dim small' }, meta),
       el('div', { class: 'small wrap-any' }, f.detail),
       f.evidence && evidence(f.evidence),
       f.solution && el('div', { class: 'small wrap-any' }, el('b', { class: 'strong' }, 'Fix: '), f.solution),
-      key && el('div', null, el('button', { class: 'btn sm', type: 'button', onclick: () => { closeDrawer(); openIssue(key); } }, 'Open issue', icon('right'))));
+      el('div', { class: 'row-flex' },
+        openLinkFor(h.ip, f.port, op.service, op.banner, h.facts),
+        key && el('button', { class: 'btn sm', type: 'button', onclick: () => { closeDrawer(); openIssue(key); } }, 'Open issue', icon('right'))));
   }
 
   // ---------- chrome ----------
@@ -959,7 +1053,7 @@
   function render() {
     if (!S.authed) return;
     const ae = document.activeElement;
-    const fid = ae && ae.id && ae.tagName === 'INPUT' ? ae.id : null;
+    const fid = ae && ae.id && (ae.tagName === 'INPUT' || ae.tagName === 'SELECT') ? ae.id : null;
     let ss = null, se = null;
     if (fid) { try { ss = ae.selectionStart; se = ae.selectionEnd; } catch (_) { /* not a text input */ } }
     const views = { dashboard: viewDashboard, devices: viewDevices, vulns: viewVulns, scans: viewScans, map: viewMap, settings: viewSettings };
@@ -982,7 +1076,9 @@
     S.starting = true;
     render();
     try {
-      const r = await api('/api/scan', { method: 'POST', body: { template: S.policy } });
+      const body = { template: S.policy };
+      if (S.range.trim()) body.range = S.range.trim();
+      const r = await api('/api/scan', { method: 'POST', body });
       if (r.ok) {
         toast('Scan started');
         S.current = 'live';
@@ -1020,6 +1116,7 @@
     const L = [
       'SherSec scan summary',
       `Network:   ${d.network}${d.cidr ? ' (' + d.cidr + ')' : ''}`,
+      ...(d.range ? [`Range:     ${d.range}`] : []),
       `Started:   ${fmtDT(d.startedAt)}`,
       `Completed: ${d.live ? 'in progress' : fmtDT(d.finishedAt)}`,
       `Duration:  ${fmtDur(d.durationMs)}`,
@@ -1074,6 +1171,9 @@
         e.target.dispatchEvent(new MouseEvent('click', { bubbles: true }));
       }
     });
+    const isList = e => e.target && e.target.tagName === 'SELECT';
+    ['pointerdown', 'keydown'].forEach(t => document.addEventListener(t, e => { if (isList(e)) choosing = e.key === 'Escape' || e.key === 'Tab' ? 0 : Date.now(); }));
+    ['change', 'focusout'].forEach(t => document.addEventListener(t, e => { if (isList(e)) choosing = 0; }, true));
     document.addEventListener('visibilitychange', () => { if (!document.hidden) kick(200); });
     setInterval(() => {
       document.querySelectorAll('[data-since]').forEach(n => { n.textContent = fmtDur(serverNow() - Number(n.getAttribute('data-since'))); });

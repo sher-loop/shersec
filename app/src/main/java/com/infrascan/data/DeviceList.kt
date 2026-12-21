@@ -3,6 +3,8 @@ package com.infrascan.data
 import com.infrascan.net.Host
 import com.infrascan.net.ScanRecord
 import com.infrascan.net.Severity
+import com.infrascan.net.forHost
+import com.infrascan.net.knows
 import com.infrascan.vuln.Templates
 import org.json.JSONArray
 import org.json.JSONObject
@@ -49,8 +51,6 @@ object DeviceList {
         "${p.port}/${p.service}" + (p.product?.let { " ($it)" } ?: "")
     }
 
-    private fun network(r: ScanRecord) = r.network.mode?.let { "$it · this phone" } ?: r.network.ssid ?: r.network.cidr ?: "Network"
-
     // ================================================================== CSV
 
     /**
@@ -67,9 +67,9 @@ object DeviceList {
         appendLine(COLUMNS.joinToString(","))
         sorted(r).forEach { h ->
             appendLine(listOf(
-                h.ip, h.hostname, labels[h.key], h.mac, h.vendor, h.type.label, h.os,
+                h.ip, h.hostname, labels.forHost(h), h.mac, h.vendor, h.type.label, h.os,
                 h.openPorts.joinToString(" ") { it.port.toString() }, services(h),
-                h.latencyMs?.toString(), role(h), if (h.key in known) "yes" else "no", risk(h), issues(h).toString(),
+                h.latencyMs?.toString(), role(h), if (known.knows(h)) "yes" else "no", risk(h), issues(h).toString(),
                 h.nameSource, h.osSource,
             ).joinToString(",") { cell(it) })
         }
@@ -82,7 +82,8 @@ object DeviceList {
     fun txt(r: ScanRecord, labels: Map<String, String>, known: Set<String> = emptySet()): String = buildString {
         val list = sorted(r)
         appendLine("SherSec · device list")
-        appendLine("Network    ${network(r)}${r.network.cidr?.let { if (r.network.ssid != null || r.network.mode != null) " · $it" else "" } ?: ""}")
+        appendLine("Network    ${r.network.label}${r.network.cidr?.let { if (r.network.ssid != null || r.network.mode != null) " · $it" else "" } ?: ""}")
+        r.range?.let { appendLine("Range      $it") }
         r.network.gateway?.let { appendLine("Gateway    $it") }
         appendLine("Started    ${Fmt.dateTime(r.startedAt)}")
         appendLine("Completed  ${r.finishedAt?.let { "${Fmt.dateTime(it)} · ${Fmt.duration(r.durationMs)}" } ?: "not recorded"}")
@@ -94,7 +95,7 @@ object DeviceList {
         val rows = list.mapIndexed { i, h ->
             val ports = h.openPorts.map { it.port }
             listOf(
-                "${i + 1}", h.ip, labels[h.key]?.takeIf { it.isNotBlank() } ?: h.hostname ?: "-",
+                "${i + 1}", h.ip, h.title(labels.forHost(h)) ?: "-",
                 h.mac ?: "-", h.vendor ?: "-",
                 h.type.label,
                 h.os ?: "-",
@@ -116,8 +117,8 @@ object DeviceList {
     fun json(r: ScanRecord, labels: Map<String, String>, known: Set<String> = emptySet()): JSONObject = JSONObject().apply {
         put("app", "SherSec")
         put("network", JSONObject().apply {
-            put("name", network(r)); put("ssid", r.network.ssid ?: JSONObject.NULL); put("cidr", r.network.cidr ?: JSONObject.NULL)
-            put("gateway", r.network.gateway ?: JSONObject.NULL)
+            put("name", r.network.label); put("ssid", r.network.ssid ?: JSONObject.NULL); put("cidr", r.network.cidr ?: JSONObject.NULL)
+            put("gateway", r.network.gateway ?: JSONObject.NULL); put("range", r.range ?: JSONObject.NULL)
         })
         put("scan", JSONObject().apply {
             put("startedAt", Fmt.iso(r.startedAt)); put("finishedAt", r.finishedAt?.let { Fmt.iso(it) } ?: JSONObject.NULL)
@@ -126,7 +127,7 @@ object DeviceList {
         put("devices", JSONArray().apply {
             sorted(r).forEach { h ->
                 put(JSONObject().apply {
-                    put("ip", h.ip); put("hostname", h.hostname ?: JSONObject.NULL); put("label", labels[h.key] ?: JSONObject.NULL)
+                    put("ip", h.ip); put("hostname", h.hostname ?: JSONObject.NULL); put("label", labels.forHost(h) ?: JSONObject.NULL)
                     put("mac", h.mac ?: JSONObject.NULL); put("vendor", h.vendor ?: JSONObject.NULL); put("type", h.type.label)
                     put("os", h.os ?: JSONObject.NULL)
                     put("openPorts", JSONArray().apply {
@@ -135,7 +136,7 @@ object DeviceList {
                         }
                     })
                     put("latencyMs", h.latencyMs ?: JSONObject.NULL); put("gateway", h.isGateway); put("self", h.isSelf)
-                    put("trusted", h.key in known); put("risk", h.worstSeverity?.name ?: JSONObject.NULL); put("issues", issues(h))
+                    put("trusted", known.knows(h)); put("risk", h.worstSeverity?.name ?: JSONObject.NULL); put("issues", issues(h))
                     put("nameSource", h.nameSource ?: JSONObject.NULL); put("osSource", h.osSource ?: JSONObject.NULL)
                 })
             }

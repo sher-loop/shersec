@@ -29,6 +29,7 @@ import androidx.compose.ui.unit.sp
 import com.infrascan.data.Glyphs
 import com.infrascan.net.Host
 import com.infrascan.net.Severity
+import com.infrascan.net.forHost
 import com.infrascan.vuln.CveGroup
 import com.infrascan.vuln.Family
 import com.infrascan.vuln.FindingGroup
@@ -98,7 +99,7 @@ fun VulnsScreen(s: UiState, vm: AppViewModel) {
                 if (groups.isEmpty() && hosts.isNotEmpty()) item { Empty(f.kevOnly) }
             }
             VulnView.HOSTS -> {
-                items(ranked, key = { "h" + it.ip }) { h -> HostVulnRow(h, s.labels[h.key]) { vm.select(h.ip) } }
+                items(ranked, key = { "h" + it.ip }) { h -> HostVulnRow(h, s.labels.forHost(h)) { vm.select(h.ip) } }
                 if (ranked.isEmpty() && hosts.isNotEmpty()) item { Empty(f.kevOnly) }
             }
             VulnView.CVES -> {
@@ -149,7 +150,7 @@ private fun HostVulnRow(h: Host, label: String?, onClick: () -> Unit) {
             DeviceGlyph(h.type, color = C.Accent, size = 22.dp)
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
-                Text(h.title(label) ?: h.vendor ?: "Unknown device", fontWeight = FontWeight.Bold, color = C.White, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(h.nameOrKind(label), fontWeight = FontWeight.Bold, color = C.White, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(h.ip + (h.os?.let { "  ·  $it" } ?: ""), color = C.Mid, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             h.worstSeverity?.let { SevTag(it) }

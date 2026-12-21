@@ -11,11 +11,14 @@ import android.graphics.pdf.PdfDocument
 import androidx.compose.ui.graphics.asAndroidPath
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.core.content.FileProvider
+import com.infrascan.net.WifiAudit
+import com.infrascan.net.Subnet
 import com.infrascan.BuildConfig
 import com.infrascan.net.Finding
 import com.infrascan.net.Host
 import com.infrascan.net.ScanRecord
 import com.infrascan.net.Severity
+import com.infrascan.net.forHost
 import com.infrascan.vuln.FindingFilter
 import com.infrascan.vuln.FindingGroup
 import com.infrascan.vuln.Groups
@@ -102,13 +105,20 @@ class ReportModel(
     }
     val policy: String = r.policy?.let { Templates.byId(it).name } ?: "Discovery"
     val caseId: String = Fmt.caseId(r.startedAt)
-    val networkName: String = r.network.ssid ?: r.network.mode?.let { "$it (this phone)" } ?: r.network.cidr ?: "Local network"
+    val networkName: String = r.network.label
+
+    /** The range scanned when it was not the whole network. */
+    val range: String? = r.range
+
+    /** What was scanned: the range typed in, or the block of the network the phone was on. */
+    val scope: String = r.range ?: r.network.localIp?.let { Subnet.scanned(it, r.network.prefix) } ?: "—"
 
     /** Header facts: case number, scope and the scan's start and completion times. */
     val facts: List<Pair<String, String>> = listOf(
         "Case" to caseId,
         "Network" to networkName,
         "Subnet" to (r.network.cidr ?: "—"),
+    ) + listOfNotNull(r.range?.let { "Range" to it }) + listOf(
         "Scan started" to Fmt.dateTime(r.startedAt),
         "Scan completed" to (r.finishedAt?.let { Fmt.dateTime(it) } ?: "—"),
         "Duration" to Fmt.duration(r.durationMs),
@@ -127,10 +137,10 @@ class ReportModel(
         }.sortedWith(compareByDescending<Fix> { it.priority }.thenByDescending { it.severity.ordinal })
 
     /** Name column for CSV ("-" when nothing is known). */
-    fun name(h: Host) = labels[h.key] ?: h.hostname ?: h.vendor ?: "-"
+    fun name(h: Host) = h.title(labels.forHost(h)) ?: h.vendor ?: "-"
 
-    /** First line of a device cell: label, hostname, then vendor. The IP goes underneath. */
-    fun title(h: Host) = h.title(labels[h.key]) ?: h.vendor ?: "Unknown device"
+    /** First line of a device cell: label, hostname, or what it looks like. The IP goes underneath. */
+    fun title(h: Host) = h.nameOrKind(labels.forHost(h))
 
     fun count(h: Host, s: Severity) = h.activeFindings.count { it.severity == s }
 }
@@ -305,6 +315,13 @@ footer{margin-top:42px;padding-top:12px;border-top:1px solid var(--line);color:v
     private fun device(m: ReportModel, x: Host, size: Int = 18) =
         "<div class=dev>${Glyphs.svg(Glyphs.device(x.type), size)}<div><b>${h(m.title(x))}</b><span class=\"small mono\">${h(x.ip)}</span></div></div>"
 
+    private fun wifiFacts(w: WifiAudit): List<Pair<String, String>> = listOf(
+        "Network" to (w.ssid ?: "—"), "Security" to (w.connected?.security ?: "—"),
+        "Access points" to w.own.size.toString(), "Networks heard" to w.networks.size.toString(),
+    )
+
+    private fun wifiFindings(w: WifiAudit, o: ReportOptions) = w.active.filter { it.severity.ordinal >= o.minSeverity.ordinal }
+
     private fun section(sb: StringBuilder, title: String, icon: String) = sb.append("<h2>${Glyphs.svg(icon, 20)}${h(title)}</h2>")
 
     fun html(m: ReportModel): String = buildString {
@@ -323,7 +340,7 @@ footer{margin-top:42px;padding-top:12px;border-top:1px solid var(--line);color:v
         if (o.execSummary) {
             section(this, "Executive summary", Glyphs.SHIELD)
             append("<p>SherSec examined <b>${m.hosts.size}</b> device${if (m.hosts.size != 1) "s" else ""} on <b>${h(m.networkName)}</b>")
-            n.cidr?.let { append(" (${h(it)})") }
+            (m.range ?: n.cidr)?.let { append(" (${h(it)})") }
             append(" with the <b>${h(m.policy)}</b> policy. Overall rating: <span class=\"pill ${m.rating.substringBefore(' ')}\">${h(m.rating)}</span></p>")
             append("<div class=cards>")
             SEV.forEach { s ->
@@ -432,10 +449,38 @@ footer{margin-top:42px;padding-top:12px;border-top:1px solid var(--line);color:v
             append("</tbody></table>")
         }
 
+        r.wifi?.let { w ->
+            section(this, "Wi-Fi", Glyphs.WIFI)
+            append("<table class=kv><tbody>")
+            wifiFacts(w).forEach { (k, v) -> append("<tr><th>$k</th><td>${h(v)}</td></tr>") }
+            append("</tbody></table>")
+            val fs = wifiFindings(w, o)
+            if (fs.isEmpty()) append("<p class=small>No Wi-Fi issues at the selected severity.</p>")
+            else {
+                append("<table>${cols("86px", "*")}${head("Severity", "Issue")}<tbody>")
+                fs.forEach { f ->
+                    append("<tr><td>${sev(f.severity)}</td><td><b>${h(f.title)}</b><br><span class=small>${h(f.detail)}</span>")
+                    f.evidence?.let { append("<br><span class=mono>${h(it)}</span>") }
+                    f.solution?.let { append("<br><span class=small>Fix: ${h(it)}</span>") }
+                    append("</td></tr>")
+                }
+                append("</tbody></table>")
+            }
+            if (w.own.isNotEmpty()) {
+                append("<table>${cols("*", "22%", "14%", "26%")}${head("Access point", "Band", "#Signal", "Security")}<tbody>")
+                w.own.forEach { a ->
+                    append("<tr><td><span class=mono>${h(a.bssid.uppercase())}</span>${if (a.connected) " <span class=tag>CONNECTED</span>" else ""}<br><span class=small>${h(a.vendor ?: "")}</span></td>")
+                    append("<td>${h(listOf(a.band, a.standard.orEmpty()).filter { it.isNotEmpty() }.joinToString(" · "))}</td><td class=num>${a.rssi} dBm</td>")
+                    append("<td>${h(a.security)}${if (a.wps) " <span class=tag>WPS</span>" else ""}</td></tr>")
+                }
+                append("</tbody></table>")
+            }
+        }
+
         section(this, "Scope and method", Glyphs.SLIDERS)
         append("<table class=kv><tbody>")
         listOf(
-            "Network" to m.networkName, "Subnet" to (n.cidr ?: "—"), "Gateway" to (n.gateway ?: "—"),
+            "Network" to m.networkName, "Subnet" to (n.cidr ?: "—"), "Range scanned" to m.scope, "Gateway" to (n.gateway ?: "—"),
             "Mode" to (n.mode?.let { "$it (the scanning phone is the router)" } ?: "Wi-Fi / LAN client"),
             "Policy" to m.policy,
             "Scan started" to Fmt.dateTime(r.startedAt), "Scan completed" to (r.finishedAt?.let { Fmt.dateTime(it) } ?: "—"),
@@ -767,7 +812,7 @@ footer{margin-top:42px;padding-top:12px;border-top:1px solid var(--line);color:v
                 cards()
                 ratingLine()
                 para("SherSec examined ${m.hosts.size} device${if (m.hosts.size != 1) "s" else ""} on ${m.networkName}" +
-                    (r.network.cidr?.let { " ($it)" } ?: "") + " with the ${m.policy} policy. ${m.exposedHosts.size} of ${m.hosts.size} " +
+                    ((r.range ?: r.network.cidr)?.let { " ($it)" } ?: "") + " with the ${m.policy} policy. ${m.exposedHosts.size} of ${m.hosts.size} " +
                     "devices have findings at ${o.minSeverity.name} or above." +
                     if (m.kevCount > 0) " ${m.kevCount} issue(s) are on the CISA Known Exploited Vulnerabilities list and should be fixed first." else "")
                 val top = m.groups.filter { !it.suppressed }.take(10)
@@ -883,12 +928,31 @@ footer{margin-top:42px;padding-top:12px;border-top:1px solid var(--line);color:v
                 )
             }
 
+            r.wifi?.let { w ->
+                heading("Wi-Fi", Glyphs.WIFI)
+                para(wifiFacts(w).joinToString("  ·  ") { (k, v) -> "$k: $v" }, body, after = 6f)
+                val fs = wifiFindings(w, o)
+                // table() needs at least one row.
+                if (fs.isEmpty()) para("No Wi-Fi issues at the selected severity.", small)
+                else table(listOf(Col("Severity", 0.75f), Col("Issue", 4.75f)), fs.map { f ->
+                    listOf(Cell(sev = f.severity), Cell(f.title, bodyB, sub = listOfNotNull(f.evidence, f.solution?.let { "Fix: $it" }).joinToString("  ·  ")))
+                })
+                if (w.own.isNotEmpty()) {
+                    y += 6f
+                    table(listOf(Col("Access point", 2.2f), Col("Band", 1.3f), Col("Signal", 0.8f, right = true), Col("Security", 1.7f)), w.own.map { a ->
+                        listOf(Cell(a.bssid.uppercase() + if (a.connected) "  (connected)" else "", mono, sub = a.vendor),
+                            Cell(listOf(a.band, a.standard.orEmpty()).filter { it.isNotEmpty() }.joinToString(" · ")),
+                            Cell("${a.rssi} dBm"), Cell(a.security + if (a.wps) " · WPS" else ""))
+                    })
+                }
+            }
+
             heading("Scope and method", Glyphs.SLIDERS)
             val n = r.network
             table(
                 listOf(Col("Item", 1.3f), Col("Value", 4.2f)),
                 listOf(
-                    "Network" to m.networkName, "Subnet" to (n.cidr ?: "—"), "Gateway" to (n.gateway ?: "—"),
+                    "Network" to m.networkName, "Subnet" to (n.cidr ?: "—"), "Range scanned" to m.scope, "Gateway" to (n.gateway ?: "—"),
                     "Mode" to (n.mode?.let { "$it (the scanning phone is the router)" } ?: "Wi-Fi / LAN client"),
                     "Policy" to m.policy,
                     "Scan started" to Fmt.dateTime(r.startedAt), "Scan completed" to (r.finishedAt?.let { Fmt.dateTime(it) } ?: "—"),

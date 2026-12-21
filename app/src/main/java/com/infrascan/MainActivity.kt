@@ -264,9 +264,9 @@ private fun TopBar(s: UiState, onMenu: () -> Unit, onSettings: () -> Unit, onWeb
                 Spacer(Modifier.width(2.dp))
                 BlinkCursor()
             }
-        } else Text("READY", color = C.Dim, fontSize = 11.sp, letterSpacing = 2.sp, modifier = Modifier.padding(horizontal = 6.dp))
+        }
         if (s.web.running) IconBtn(Glyphs.GLOBE, onWeb, C.Accent)
-        IconBtn(Glyphs.SLIDERS, onSettings)
+        IconBtn(Glyphs.GEAR, onSettings)
     }
     Box(Modifier.fillMaxWidth().height(1.dp).background(C.Line2))
 }
@@ -313,7 +313,7 @@ private fun Sidebar(s: UiState, vm: AppViewModel, go: (Tab) -> Unit, requestNoti
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Glyph(Glyphs.WIFI, color = C.Accent, size = 16.dp)
                 Spacer(Modifier.width(8.dp))
-                Text(n?.mode?.let { "$it · this phone" } ?: n?.ssid ?: n?.cidr ?: "Not connected", color = C.White,
+                Text(n?.takeIf { it.localIp != null }?.label ?: "Not connected", color = C.White,
                     fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
             }
             Text(listOfNotNull(n?.cidr, n?.localIp?.let { "you $it" }).joinToString(" · ").ifEmpty { "Join a Wi-Fi network to scan" },
