@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SherSec desktop</title>
+<style>
+  :root{--bg:#0d1117;--card:#161b22;--line:#30363d;--fg:#e6edf3;--dim:#8b949e;--accent:#2f81f7}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,Segoe UI,Roboto,sans-serif}
+  header{padding:16px 20px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+  h1{font-size:16px;margin:0;font-weight:600;letter-spacing:.3px}
+  .tag{font-size:11px;color:var(--dim);border:1px solid var(--line);border-radius:999px;padding:2px 9px}
+  button{background:var(--accent);color:#fff;border:0;border-radius:6px;padding:7px 14px;font-size:13px;cursor:pointer}
+  button:disabled{opacity:.5;cursor:default}
+  main{padding:18px 20px;max-width:1000px;margin:0 auto}
+  .meta{color:var(--dim);margin:0 0 14px}
+  .host{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-bottom:12px}
+  .host h2{font-size:15px;margin:0 0 2px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  .kind{font-size:11px;color:var(--dim);font-weight:400;border:1px solid var(--line);border-radius:4px;padding:1px 7px}
+  .sub{color:var(--dim);font-size:12px;margin:0 0 10px}
+  .ports{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
+  .port{border:1px solid var(--line);border-radius:6px;padding:4px 8px;font-size:12px;display:flex;gap:7px;align-items:center}
+  .port .svc{color:var(--dim)}
+  a.open{color:var(--accent);text-decoration:none;border:1px solid var(--accent);border-radius:4px;padding:0 6px;font-size:11px}
+  .banner{color:var(--dim);font-size:11px;font-family:ui-monospace,Consolas,monospace;margin-left:4px}
+  .finding{border-left:3px solid var(--line);padding:6px 0 6px 10px;margin:8px 0}
+  .finding .t{font-weight:600}
+  .finding .d{color:var(--dim);font-size:12px;white-space:pre-wrap;margin-top:3px}
+  .sev{font-size:10px;font-weight:700;border-radius:4px;padding:1px 6px;margin-right:8px;color:#fff;vertical-align:middle}
+  .CRITICAL{background:#da3633}.HIGH{background:#f85149}.MEDIUM{background:#d29922;color:#000}.LOW{background:#388bfd}.INFO{background:#484f58}
+  .b-CRITICAL{border-color:#da3633}.b-HIGH{border-color:#f85149}.b-MEDIUM{border-color:#d29922}.b-LOW{border-color:#388bfd}.b-INFO{border-color:#484f58}
+  .vo{font-size:10px;color:var(--dim);border:1px solid var(--line);border-radius:4px;padding:0 5px;margin-left:6px}
+  .empty{color:var(--dim);padding:40px 0;text-align:center}
+  .err{color:#f85149}
+  .spin{display:inline-block;width:14px;height:14px;border:2px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:s .7s linear infinite;vertical-align:middle}
+  @keyframes s{to{transform:rotate(360deg)}}
+  footer{color:var(--dim);font-size:11px;text-align:center;padding:14px}
+</style>
+</head>
+<body>
+<header>
+  <h1>SherSec <span style="color:var(--accent)">desktop</span></h1>
+  <span class="tag" id="ver">·</span>
+  <span class="tag" id="sum"></span>
+  <span style="flex:1"></span>
+  <button id="rescan">Scan</button>
+</header>
+<main>
+  <p class="meta" id="meta"></p>
+  <div id="list"><div class="empty">Click <b>Scan</b> to discover and assess devices on your network.</div></div>
+</main>
+<footer>Non-intrusive safe checks only. Version matches may be back-ported — verify before acting.</footer>
+<script>
+const WEB = new Set([80,81,591,2080,2082,2083,3000,4040,5000,5601,7000,8000,8008,8080,8081,8088,8181,8880,8888,9000,9080,9090,10000,32400]);
+const TLS = new Set([443,8443,4443,9443,10443,8834]);
+const $ = (s)=>document.querySelector(s);
+
+function el(tag, cls, text){const e=document.createElement(tag); if(cls)e.className=cls; if(text!=null)e.textContent=text; return e;}
+
+function openLink(ip, port){
+  if(!WEB.has(port) && !TLS.has(port)) return null;
+  const scheme = TLS.has(port) ? 'https' : 'http';
+  const a = el('a','open','Open');
+  a.href = `${scheme}://${ip}:${port}`; a.target='_blank'; a.rel='noopener';
+  return a;
+}
+
+function hostCard(h){
+  const c = el('div','host');
+  const title = el('h2'); title.appendChild(el('span',null,h.ip));
+  title.appendChild(el('span','kind',h.type||'UNKNOWN'));
+  c.appendChild(title);
+  const bits=[]; if(h.mac)bits.push(h.mac); if(h.hostname)bits.push(h.hostname); bits.push('found via '+(h.foundVia||'?'));
+  c.appendChild(el('p','sub',bits.join('  ·  ')));
+
+  const ports = el('div','ports');
+  (h.openPorts||[]).forEach(p=>{
+    const pe = el('div','port');
+    pe.appendChild(el('span',null,String(p.port)));
+    pe.appendChild(el('span','svc',p.service||'tcp'));
+    const lk = openLink(h.ip,p.port); if(lk) pe.appendChild(lk);
+    if(p.banner) pe.appendChild(el('span','banner',p.banner.slice(0,60)));
+    ports.appendChild(pe);
+  });
+  if((h.openPorts||[]).length) c.appendChild(ports);
+
+  (h.findings||[]).forEach(f=>{
+    const fe = el('div','finding b-'+f.severity);
+    const head = el('div','t');
+    head.appendChild(el('span','sev '+f.severity, f.severity));
+    head.appendChild(document.createTextNode(f.title));
+    if(f.confirmed===false) head.appendChild(el('span','vo','version-only'));
+    fe.appendChild(head);
+    if(f.detail) fe.appendChild(el('div','d',f.detail));
+    c.appendChild(fe);
+  });
+  return c;
+}
+
+async function scan(){
+  const btn=$('#rescan'); btn.disabled=true;
+  $('#list').innerHTML=''; $('#list').appendChild(Object.assign(el('div','empty'),{innerHTML:'<span class="spin"></span> Scanning… this can take a minute'}));
+  $('#sum').textContent=''; $('#meta').textContent='';
+  try{
+    const r = await fetch('/api/scan'); const data = await r.json();
+    if(data.error){ $('#list').innerHTML=''; $('#list').appendChild(el('div','empty err','Error: '+data.error)); btn.disabled=false; return; }
+    render(data);
+  }catch(e){ $('#list').innerHTML=''; $('#list').appendChild(el('div','empty err','Error: '+e)); }
+  btn.disabled=false;
+}
+
+function render(data){
+  const secs=((data.finished-data.started)/1000).toFixed(1);
+  $('#meta').textContent=`${data.subnet} · local ${data.localIp} · ${data.scannedCount} addresses · ${secs}s`;
+  let crit=0,high=0,med=0,low=0;
+  (data.hosts||[]).forEach(h=>(h.findings||[]).forEach(f=>{
+    if(f.severity==='CRITICAL')crit++; else if(f.severity==='HIGH')high++; else if(f.severity==='MEDIUM')med++; else if(f.severity==='LOW')low++;
+  }));
+  $('#sum').textContent=`${(data.hosts||[]).length} hosts · ${crit} crit · ${high} high · ${med} med · ${low} low`;
+  const list=$('#list'); list.innerHTML='';
+  if(!(data.hosts||[]).length){ list.appendChild(el('div','empty','No devices found.')); return; }
+  data.hosts.forEach(h=>list.appendChild(hostCard(h)));
+}
+
+$('#rescan').addEventListener('click',scan);
+fetch('/api/version').then(r=>r.json()).then(d=>{$('#ver').textContent='v'+d.version}).catch(()=>{});
+</script>
+</body>
+</html>

@@ -1,0 +1,24 @@
+[package]
+name = "sherscan"
+version = "1.7.0"
+edition = "2021"
+description = "SherSec desktop — a lightweight LAN scanner and vulnerability assessor for Windows and Linux"
+license = "MIT"
+
+# One small, static binary. No async runtime: a bounded pool of OS threads drives the TCP connect
+# scan, and the web dashboard is a tiny blocking HTTP server. Only serde is pulled in, for the JSON API
+# and for reading the shared vulnerability database (vulndb.json) that the Android app also uses.
+[[bin]]
+name = "sherscan"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "z"     # optimise for size: a small, lightweight binary
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
