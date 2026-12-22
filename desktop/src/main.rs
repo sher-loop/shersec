@@ -5,7 +5,9 @@
 //! guesses passwords, injects, or exploits. Only private (RFC 1918 / CGNAT / link-local) ranges scan.
 
 mod arp;
+mod classify;
 mod model;
+mod pdf;
 mod scan;
 mod subnet;
 mod vuln;
@@ -18,11 +20,11 @@ use std::net::Ipv4Addr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The vulnerability database is embedded, so the binary is self-contained (no side files to ship).
-const VULNDB: &[u8] = include_bytes!("../../app/src/main/assets/vulndb.json");
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const VULNDB: &[u8] = include_bytes!("../../app/src/main/assets/vulndb.json");
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// A curated set of common TCP ports for the per-host deep scan (nmap-style top services + device ports).
-const TOP_PORTS: &[u16] = &[
+pub const TOP_PORTS: &[u16] = &[
     7, 20, 21, 22, 23, 25, 53, 80, 81, 88, 106, 110, 111, 113, 119, 135, 139, 143, 161, 179, 199, 389,
     427, 443, 444, 445, 465, 513, 514, 515, 543, 544, 548, 554, 587, 631, 646, 873, 990, 993, 995, 1025,
     1026, 1080, 1194, 1433, 1521, 1723, 1883, 2000, 2049, 2082, 2083, 2179, 2375, 2376, 2483, 3000, 3128,
@@ -32,13 +34,15 @@ const TOP_PORTS: &[u16] = &[
     9090, 9100, 9200, 9300, 9418, 9999, 10000, 10250, 10443, 11211, 15672, 27017, 32400, 49152, 50000, 62078,
 ];
 
-struct Opts {
+pub struct Opts {
     spec: Option<String>,
     serve: Option<u16>,
     json: Option<String>,
     timeout: Duration,
     workers: usize,
     use_arp: bool,
+    no_open: bool,
+    cli: bool,
 }
 
 fn now_ms() -> u64 {
@@ -53,6 +57,8 @@ fn parse_args() -> Result<Opts, String> {
         timeout: Duration::from_millis(900),
         workers: 400,
         use_arp: true,
+        no_open: false,
+        cli: false,
     };
     let mut it = std::env::args().skip(1).peekable();
     while let Some(a) = it.next() {
@@ -70,6 +76,8 @@ fn parse_args() -> Result<Opts, String> {
             "--timeout" => o.timeout = Duration::from_millis(it.next().and_then(|v| v.parse().ok()).ok_or("--timeout needs milliseconds")?),
             "--workers" => o.workers = it.next().and_then(|v| v.parse().ok()).ok_or("--workers needs a number")?,
             "--no-arp" => o.use_arp = false,
+            "--no-open" => o.no_open = true,
+            "--cli" => o.cli = true,
             s if s.starts_with('-') => return Err(format!("unknown option {s}\n\n{}", help())),
             s => o.spec = Some(match o.spec.take() {
                 Some(prev) => format!("{prev} {s}"),
@@ -87,12 +95,17 @@ fn help() -> String {
 USAGE:
   sherscan [RANGE] [options]
 
+With no arguments it opens the dashboard (the same panel as the phone app) in your
+browser and you scan from there. Give a RANGE with --cli for a one-off text scan.
+
 RANGE   addresses to scan: a.b.c.d, a.b.c.d/nn, a-b, a.b.c.* or a list.
         Omitted, it scans the /24 around this machine. Private ranges only.
 
 OPTIONS:
-  --serve [PORT]   serve the web dashboard (default port 8787) instead of printing
-  --json FILE      also write the result as JSON
+  --serve [PORT]   open the dashboard on PORT (default 8787); this is the default action
+  --no-open        serve the dashboard but do not open a browser
+  --cli            run one scan and print a text report instead of the dashboard
+  --json FILE      (with --cli) also write the result as JSON
   --timeout MS     per-connection timeout in ms (default 900)
   --workers N      concurrent probes (default 400)
   --no-arp         do not read the ARP table
@@ -183,7 +196,7 @@ fn run_scan(o: &Opts) -> Result<ScanResult, String> {
                 Port { port: p, service: vuln::service_name(p).to_string(), banner, product: None }
             })
             .collect();
-        h.kind = classify(&h);
+        h.kind = classify::device_type(&h);
         db.assess(&mut h);
         hosts.push(h);
     }
@@ -201,28 +214,6 @@ fn run_scan(o: &Opts) -> Result<ScanResult, String> {
         progress(&format!("Done in {:.1}s · {} host(s) · db {} products", clock.elapsed().as_secs_f32(), r.hosts.len(), db.product_count()));
         r
     })
-}
-
-/// A rough device type from open ports (kept simple; the Android app's classifier is richer).
-fn classify(h: &Host) -> String {
-    let ports: HashSet<u16> = h.open_ports.iter().map(|p| p.port).collect();
-    let has = |p: u16| ports.contains(&p);
-    if has(9100) || has(515) || has(631) {
-        "PRINTER"
-    } else if has(445) && has(3389) {
-        "WINDOWS"
-    } else if has(445) || has(139) {
-        "FILE/SMB"
-    } else if has(22) && !has(80) && !has(443) {
-        "SSH HOST"
-    } else if has(80) || has(443) || has(8080) || has(8443) {
-        "WEB/DEVICE"
-    } else if has(53) {
-        "DNS/ROUTER"
-    } else {
-        "UNKNOWN"
-    }
-    .to_string()
 }
 
 fn sev_tag(s: Severity) -> &'static str {
@@ -288,9 +279,13 @@ fn main() {
         }
     };
 
-    if let Some(port) = o.serve {
-        if let Err(e) = web::serve(port, &o.spec, o.timeout, o.workers, o.use_arp) {
-            eprintln!("serve failed: {e}");
+    let opts = web::ScanOpts { timeout: o.timeout, workers: o.workers, use_arp: o.use_arp };
+    // Default action is the dashboard; --cli (or --json without --serve) runs a one-off text scan.
+    let do_serve = !o.cli && (o.serve.is_some() || o.json.is_none());
+    if do_serve {
+        let port = o.serve.unwrap_or(8787);
+        if let Err(e) = web::serve(port, &o.spec, opts, !o.no_open) {
+            eprintln!("error: {e}");
         }
         return;
     }

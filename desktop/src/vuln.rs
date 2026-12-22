@@ -2,10 +2,53 @@
 //! version into findings by range/exact match, and add a few non-intrusive "exposed service" notes.
 //! Version matches are flagged confirmed=false — a banner cannot tell whether a distro back-ported a fix.
 
-use crate::model::{Finding, Host, Severity};
+use crate::model::{CveRef, Finding, Host, Severity};
 use serde::Deserialize;
 use std::cmp::Ordering;
 use std::collections::HashMap;
+
+/// Human label for a finding family (mirrors the Android app's family labels).
+pub fn family_label(family: &str) -> &'static str {
+    match family {
+        "REMOTE_ACCESS" => "Remote access",
+        "NETWORK" => "Network gear",
+        "WIFI" => "Wi-Fi",
+        "WINDOWS" => "Windows & SMB",
+        "SSH" => "SSH",
+        "TLS" => "SSL / TLS",
+        "WEB" => "Web servers",
+        "DATABASES" => "Databases & caches",
+        "IOT" => "IoT & embedded",
+        "CONTAINERS" => "Containers & DevOps",
+        "UNSUPPORTED" => "Unsupported software",
+        "SOFTWARE" => "Vulnerable software (CVE)",
+        "SERVICES" => "Network services",
+        "LOCAL" => "Local / credentialed",
+        "CONFIG" => "Configuration",
+        "VERSION" => "Vulnerable software (CVE)",
+        _ => "General / informational",
+    }
+}
+
+/// A priority (0.1–10), VPR-style: CVSS, raised for known-exploited and likely-exploited (EPSS).
+pub fn priority_of(cvss: f64, kev: bool, epss: f64) -> f64 {
+    let mut p = cvss;
+    if kev {
+        p = (p + 1.5).max(9.0);
+    }
+    p += epss * 1.5;
+    (p.clamp(0.1, 10.0) * 10.0).round() / 10.0
+}
+
+fn priority_from_severity(s: Severity) -> f64 {
+    match s {
+        Severity::Critical => 8.0,
+        Severity::High => 6.0,
+        Severity::Medium => 4.0,
+        Severity::Low => 2.0,
+        Severity::Info => 0.5,
+    }
+}
 
 pub fn service_name(port: u16) -> &'static str {
     match port {
@@ -134,6 +177,7 @@ struct Product {
 #[derive(Deserialize)]
 pub struct VulnDb {
     #[serde(default)]
+    #[allow(dead_code)] // kept for provenance / future display
     pub version: String,
     products: HashMap<String, Product>,
     #[serde(default)]
@@ -145,6 +189,7 @@ pub struct VulnDb {
 }
 
 impl VulnDb {
+    #[allow(dead_code)] // the binary embeds the DB; load() is for running against an external file
     pub fn load(path: &std::path::Path) -> std::io::Result<VulnDb> {
         Self::parse(&std::fs::read(path)?)
     }
@@ -159,6 +204,9 @@ impl VulnDb {
 
     fn cvss(&self, cve: &str) -> Option<f64> {
         self.cves.get(cve)?.get(0)?.as_f64()
+    }
+    fn cve_summary(&self, cve: &str) -> Option<String> {
+        self.cves.get(cve)?.get(2)?.as_str().map(|s| s.to_string())
     }
     fn is_kev(&self, cve: &str) -> bool {
         self.kev.contains_key(cve)
@@ -235,6 +283,21 @@ impl VulnDb {
             })
             .collect();
         let more = if cves.len() > 8 { format!(" … and {} more", cves.len() - 8) } else { String::new() };
+        let epss_max = scored.iter().map(|s| s.3).fold(0.0_f64, f64::max);
+        let priority = priority_of(max_cvss, any_kev, epss_max);
+        // Per-CVE detail rows for the issue's CVE table (highest CVSS first, capped).
+        let cve_details: Vec<CveRef> = scored
+            .iter()
+            .take(40)
+            .map(|(c, cvss, kev, epss)| CveRef {
+                id: c.clone(),
+                cvss: if *cvss > 0.0 { Some(*cvss) } else { None },
+                kev: *kev,
+                epss: if *epss > 0.0 { Some(*epss) } else { None },
+                summary: self.cve_summary(c),
+                fix: None,
+            })
+            .collect();
         Some(Finding {
             severity,
             title: format!("{name} {version} — {} known CVE(s)", cves.len()),
@@ -245,14 +308,17 @@ impl VulnDb {
                 more
             ),
             port: Some(port),
-            plugin_id: format!("ver:{key}"),
-            family: "VERSION".to_string(),
+            plugin_id: format!("ver:{key}:{port}"),
+            family: "SOFTWARE".to_string(),
             cvss: if max_cvss > 0.0 { Some(max_cvss) } else { None },
             cves: scored.into_iter().map(|s| s.0).collect(),
             kev: any_kev,
+            epss: if epss_max > 0.0 { Some(epss_max) } else { None },
+            priority: Some(priority),
             solution: Some(format!("Update {name} to a fixed release, or confirm your build has back-ported patches.")),
             evidence: None,
             confirmed: false,
+            cve_details,
         })
     }
 
@@ -392,18 +458,27 @@ fn exposure(port: u16) -> Option<Finding> {
         9200 => (Severity::Medium, "Elasticsearch reachable", "Elasticsearch is reachable. Ensure it is not open without authentication."),
         _ => return None,
     };
+    let family = match port {
+        23 | 3389 | 5900 => "REMOTE_ACCESS",
+        6379 | 11211 | 9200 | 3306 | 5432 | 1433 | 27017 => "DATABASES",
+        445 | 139 => "WINDOWS",
+        _ => "SERVICES",
+    };
     Some(Finding {
         severity: sev,
         title: title.to_string(),
         detail: detail.to_string(),
         port: Some(port),
         plugin_id: format!("expose:{port}"),
-        family: "CONFIG".to_string(),
+        family: family.to_string(),
         cvss: None,
         cves: vec![],
         kev: false,
+        epss: None,
+        priority: Some(priority_from_severity(sev)),
         solution: None,
         evidence: Some(format!("TCP port {port} is open.")),
         confirmed: true,
+        cve_details: vec![],
     })
 }

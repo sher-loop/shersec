@@ -77,3 +77,39 @@ fn read_table() -> HashMap<Ipv4Addr, String> {
 pub fn table() -> HashMap<Ipv4Addr, String> {
     read_table()
 }
+
+/// The machine's default-gateway IPv4, if one can be read from the OS routing table.
+#[cfg(windows)]
+pub fn default_gateway() -> Option<Ipv4Addr> {
+    let o = Command::new("ipconfig").output().ok()?;
+    let text = String::from_utf8_lossy(&o.stdout);
+    for line in text.lines() {
+        if line.contains("Default Gateway") {
+            if let Some(rest) = line.split(':').nth(1) {
+                if let Ok(ip) = rest.trim().parse::<Ipv4Addr>() {
+                    if !ip.is_unspecified() {
+                        return Some(ip);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+pub fn default_gateway() -> Option<Ipv4Addr> {
+    if let Ok(o) = Command::new("ip").args(["route", "show", "default"]).output() {
+        let text = String::from_utf8_lossy(&o.stdout);
+        // default via 192.168.1.1 dev wlan0 ...
+        for line in text.lines() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if let Some(pos) = cols.iter().position(|c| *c == "via") {
+                if let Some(ip) = cols.get(pos + 1).and_then(|s| s.parse::<Ipv4Addr>().ok()) {
+                    return Some(ip);
+                }
+            }
+        }
+    }
+    None
+}

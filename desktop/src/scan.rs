@@ -99,6 +99,7 @@ pub fn grab_banner(ip: Ipv4Addr, port: u16, timeout: Duration) -> Option<String>
 }
 
 /// Deep scan of one host: ports with banners, sorted.
+#[allow(dead_code)] // available helper; the CLI and web paths inline their own loop
 pub fn scan_host(ip: Ipv4Addr, ports: &[u16], timeout: Duration, workers: usize) -> Vec<Port> {
     let hits = connect_scan(&[ip], ports, timeout, workers);
     let mut open: Vec<u16> = hits.get(&ip).map(|v| v.iter().filter(|(_, s)| *s == State::Open).map(|(p, _)| *p).collect()).unwrap_or_default();
