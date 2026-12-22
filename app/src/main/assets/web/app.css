@@ -187,8 +187,16 @@ p { margin: 0; }
 :root[data-cyber="1"] .tag { border-radius: 0; }
 
 /* progress */
-.progress { height: 10px; background: var(--bg); border: 1px solid var(--line); border-radius: 999px; overflow: hidden; }
+.progress { position: relative; height: 10px; background: var(--bg); border: 1px solid var(--line); border-radius: 999px; overflow: hidden; }
 .progress > i { display: block; height: 100%; background: var(--accent); border-radius: 999px; transition: width .4s ease; }
+/* A sheen sweeps the track while a scan runs, so the bar reads as busy even between status polls
+   and during long phases where the numeric width holds steady. The .progress bar is only rendered
+   while a scan is running, so this needs no on/off toggle. */
+.progress::after { content: ""; position: absolute; inset: 0; border-radius: 999px; pointer-events: none;
+  background: linear-gradient(90deg, transparent 0, rgba(255,255,255,.28) 50%, transparent 100%);
+  background-size: 40% 100%; background-repeat: no-repeat; animation: sher-sheen 1.15s linear infinite; }
+@keyframes sher-sheen { from { background-position: -40% 0; } to { background-position: 140% 0; } }
+@media (prefers-reduced-motion: reduce) { .progress::after { animation: none; } }
 :root[data-cyber="1"] .progress, :root[data-cyber="1"] .progress > i { border-radius: 0; }
 :root[data-cyber="1"] .progress > i { background: repeating-linear-gradient(90deg, var(--accent) 0 8px, transparent 8px 10px); }
 

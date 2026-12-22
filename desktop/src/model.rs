@@ -91,6 +91,8 @@ pub struct Finding {
     /// false = matched only on a version string that a distro may have back-ported a fix for.
     #[serde(default = "yes")]
     pub confirmed: bool,
+    #[serde(rename = "seeAlso", default, skip_serializing_if = "Vec::is_empty")]
+    pub see_also: Vec<String>,
     #[serde(rename = "cveDetails", default, skip_serializing_if = "Vec::is_empty")]
     pub cve_details: Vec<CveRef>,
 }

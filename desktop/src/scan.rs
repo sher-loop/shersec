@@ -39,7 +39,20 @@ pub fn connect_scan(
     timeout: Duration,
     workers: usize,
 ) -> HashMap<Ipv4Addr, Vec<(u16, State)>> {
+    connect_scan_progress(targets, ports, timeout, workers, |_| {})
+}
+
+/// As `connect_scan`, but reports completion as a 0.0..=1.0 fraction so a caller can drive a live
+/// progress bar during this phase (it is the longest part of a scan and otherwise looks frozen).
+pub fn connect_scan_progress(
+    targets: &[Ipv4Addr],
+    ports: &[u16],
+    timeout: Duration,
+    workers: usize,
+    on_progress: impl Fn(f32),
+) -> HashMap<Ipv4Addr, Vec<(u16, State)>> {
     let jobs: Vec<(Ipv4Addr, u16)> = targets.iter().flat_map(|ip| ports.iter().map(move |p| (*ip, *p))).collect();
+    let total = jobs.len().max(1);
     let queue = Arc::new(Mutex::new(jobs.into_iter()));
     let (tx, rx) = mpsc::channel::<(Ipv4Addr, u16, State)>();
     let n = workers.clamp(1, 1024);
@@ -57,9 +70,15 @@ pub fn connect_scan(
     }
     drop(tx);
     let mut out: HashMap<Ipv4Addr, Vec<(u16, State)>> = HashMap::new();
+    let mut done = 0usize;
+    let step = (total / 100).max(1);
     for (ip, port, st) in rx {
+        done += 1;
         if st != State::Filtered {
             out.entry(ip).or_default().push((port, st));
+        }
+        if done % step == 0 || done == total {
+            on_progress(done as f32 / total as f32);
         }
     }
     for h in handles {
@@ -78,7 +97,7 @@ pub fn grab_banner(ip: Ipv4Addr, port: u16, timeout: Duration) -> Option<String>
     stream.set_read_timeout(Some(timeout)).ok()?;
     stream.set_write_timeout(Some(timeout)).ok()?;
     if HTTP_PORTS.contains(&port) {
-        let req = format!("GET / HTTP/1.0\r\nHost: {ip}\r\nUser-Agent: SherSec/1.7 (safe-check)\r\nConnection: close\r\n\r\n");
+        let req = format!("GET / HTTP/1.0\r\nHost: {ip}\r\nUser-Agent: SherSec/1.8 (safe-check)\r\nConnection: close\r\n\r\n");
         stream.write_all(req.as_bytes()).ok()?;
     }
     let mut buf = [0u8; 512];

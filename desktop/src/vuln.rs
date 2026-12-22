@@ -318,11 +318,13 @@ impl VulnDb {
             solution: Some(format!("Update {name} to a fixed release, or confirm your build has back-ported patches.")),
             evidence: None,
             confirmed: false,
+            see_also: vec![],
             cve_details,
         })
     }
 
-    /// All findings for a host: version matches from banners + non-intrusive exposure notes.
+    /// All findings for a host: version→CVE matches from banners, plus the non-intrusive plugin engine
+    /// (port, banner and probe-fact rules — the same checks the Android app runs).
     pub fn assess(&self, host: &mut Host) {
         let mut findings: Vec<Finding> = Vec::new();
         for p in &host.open_ports {
@@ -333,10 +335,12 @@ impl VulnDb {
                     }
                 }
             }
-            if let Some(f) = exposure(p.port) {
-                findings.push(f);
-            }
         }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        findings.extend(crate::plugins::evaluate(host, now));
         findings.sort_by(|a, b| b.severity.cmp(&a.severity));
         host.findings = findings;
     }
@@ -445,7 +449,36 @@ pub fn detect(port: u16, banner: &str) -> Vec<(String, String)> {
     out
 }
 
-/// A non-intrusive note for a plainly exposed service (no version, no probing).
+/// Load the vulnerability database. Preference order: an explicit `--vulndb` path, a `vulndb.json`
+/// sidecar beside the executable, a `vulndb.json` in the working directory, then the built-in copy.
+/// This is the "vulnerability database" option: drop in a newer `vulndb.json` (for example one exported
+/// from the phone app) to update detection without rebuilding. Returns the database and a source note.
+pub fn load_db(explicit: Option<&str>) -> (VulnDb, String) {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(p) = explicit {
+        candidates.push(std::path::PathBuf::from(p));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("vulndb.json"));
+        }
+    }
+    candidates.push(std::path::PathBuf::from("vulndb.json"));
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(&path) {
+            if let Ok(db) = VulnDb::parse(&bytes) {
+                let note = format!("{} ({} products)", path.display(), db.product_count());
+                return (db, note);
+            }
+        }
+    }
+    let db = VulnDb::parse(crate::VULNDB).expect("built-in vulndb must parse");
+    let note = format!("built-in ({} products)", db.product_count());
+    (db, note)
+}
+
+/// A non-intrusive note for a plainly exposed service (superseded by the plugin engine; kept for tests/fallback).
+#[allow(dead_code)]
 fn exposure(port: u16) -> Option<Finding> {
     let (sev, title, detail) = match port {
         23 => (Severity::High, "Telnet exposed", "Telnet carries logins and data in clear text. Disable it and use SSH."),
@@ -479,6 +512,7 @@ fn exposure(port: u16) -> Option<Finding> {
         solution: None,
         evidence: Some(format!("TCP port {port} is open.")),
         confirmed: true,
+        see_also: vec![],
         cve_details: vec![],
     })
 }

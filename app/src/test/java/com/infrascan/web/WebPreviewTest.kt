@@ -47,7 +47,7 @@ class WebPreviewTest {
 
 private class DemoBackend(private val theme: String) : WebBackend {
     override val appName = "SherSec"
-    override val appVersion = "1.7.0"
+    override val appVersion = "1.8.0"
     private val now = System.currentTimeMillis()
     private val net = NetworkSnapshot("HomeLab-5G", "02:00:00:aa:bb:01", "192.168.1.10", 24, "192.168.1.1", listOf("192.168.1.1"),
         -54, 866, 5220, "WPA2-PSK", true)

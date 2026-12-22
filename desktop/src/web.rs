@@ -5,7 +5,7 @@
 
 use crate::classify;
 use crate::model::{Finding, Host, Port, Severity};
-use crate::{arp, scan, subnet, vuln};
+use crate::{arp, probes, scan, subnet, vuln};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -26,11 +26,12 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct ScanOpts {
     pub timeout: Duration,
     pub workers: usize,
     pub use_arp: bool,
+    pub vulndb: Option<String>,
 }
 
 #[derive(Clone)]
@@ -256,6 +257,9 @@ fn finding_json(f: &Finding) -> Value {
     if let Some(e) = &f.evidence {
         o["evidence"] = json!(e);
     }
+    if !f.see_also.is_empty() {
+        o["seeAlso"] = json!(f.see_also);
+    }
     if !f.cve_details.is_empty() {
         o["cveDetails"] = json!(f.cve_details);
     }
@@ -386,7 +390,7 @@ fn issues_json(hosts: &[Host]) -> Vec<Value> {
             "cveDetails": cve_details,
             "detail": rep.detail,
             "solution": rep.solution,
-            "seeAlso": Vec::<String>::new(),
+            "seeAlso": rep.see_also.clone(),
             "confirmed": confirmed,
             "suppressed": false,
             "hostCount": host_ids.len(),
@@ -523,7 +527,7 @@ fn run_scan_bg(shared: Shared, template: String, range: Option<String>) {
             hosts: Vec::new(),
             saved: false,
         };
-        (app.opts, Arc::clone(&app.db), Arc::clone(&app.stop), app.net.clone(), targets)
+        (app.opts.clone(), Arc::clone(&app.db), Arc::clone(&app.stop), app.net.clone(), targets)
     };
 
     let _ = (&net, &db);
@@ -562,7 +566,14 @@ fn run_scan_bg(shared: Shared, template: String, range: Option<String>) {
             app.live.phase = "Scanning ports".into();
             app.live.progress = 0.4;
         }
-        scan::connect_scan(&alive, crate::TOP_PORTS, opts.timeout, opts.workers)
+        let sh = Arc::clone(&shared);
+        scan::connect_scan_progress(&alive, crate::TOP_PORTS, opts.timeout, opts.workers, move |f| {
+            let mut app = sh.lock().unwrap();
+            if app.live.id != 0 {
+                app.live.progress = 0.4 + 0.25 * f;
+                app.live.phase = format!("Scanning ports… {}%", (f * 100.0) as u32);
+            }
+        })
     };
 
     // Phase 3: banners + vulnerability assessment, per host (progress 0.4 -> 1.0).
@@ -589,6 +600,9 @@ fn run_scan_bg(shared: Shared, template: String, range: Option<String>) {
                 Port { port: p, service: vuln::service_name(p).to_string(), banner, product: None }
             })
             .collect();
+        if !discovery_only {
+            probes::probe_host(&mut h, opts.timeout, true);
+        }
         h.kind = classify::device_type(&h);
         h.os = guess_os(&h);
         if h.os.is_some() {
@@ -601,7 +615,7 @@ fn run_scan_bg(shared: Shared, template: String, range: Option<String>) {
 
         let mut app = shared.lock().unwrap();
         if app.live.id != 0 {
-            app.live.progress = 0.4 + 0.6 * ((i + 1) as f32 / total as f32);
+            app.live.progress = 0.65 + 0.35 * ((i + 1) as f32 / total as f32);
             app.live.phase = format!("Checked {}/{}", i + 1, total);
             app.live.hosts = built.clone();
         }
@@ -1107,79 +1121,361 @@ fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
+fn human_dt(ms: u64) -> String {
+    if ms == 0 {
+        return "—".into();
+    }
+    let secs = ms / 1000;
+    let days = secs / 86400;
+    let (y, mo, d) = civil_from_days(days as i64);
+    let h = (secs % 86400) / 3600;
+    let mi = (secs % 3600) / 60;
+    let s = secs % 60;
+    const M: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let mon = M[(mo - 1).clamp(0, 11) as usize];
+    format!("{d:02} {mon} {y:04}, {h:02}:{mi:02}:{s:02} UTC")
+}
+
+fn dur_human(ms: u64) -> String {
+    if ms == 0 {
+        return "—".into();
+    }
+    let s = ms / 1000;
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m {}s", s / 60, s % 60)
+    } else {
+        format!("{}h {}m", s / 3600, (s % 3600) / 60)
+    }
+}
+
+const REPORT_CSS: &str = r#"
+*{box-sizing:border-box}
+body{font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:var(--fg);background:var(--bg);margin:0}
+:root{
+  --bg:#FFFFFF;--panel:#F3F4F6;--line:#D9DCE1;--line2:#B8BEC6;--dim:#6B7280;--mid:#374151;--fg:#1F2937;--strong:#0B0F17;
+  --accent:#1F2937;--on-accent:#FFFFFF;--zebra:#FAFBFC;--r:8px;
+  --crit:#B42318;--high:#DC6803;--med:#CA8A04;--low:#2563EB;--info:#6B7280;--ok:#15803D;--on:#FFFFFF;
+}
+.wrap{max-width:1120px;margin:0 auto;padding:0 20px}
+main.wrap{padding-bottom:64px}
+a{color:var(--low);text-decoration:none;word-break:break-all}
+a:hover{text-decoration:underline}
+.hero{background:var(--accent);color:var(--on-accent);padding:26px 0 24px;margin-bottom:8px}
+.brand{font-weight:800;letter-spacing:.5px;font-size:12px;opacity:.8;text-transform:uppercase}
+.hero h1{font-size:26px;margin:6px 0 4px}
+.hero .tag{opacity:.82;font-size:13px}
+.hero .meta{margin-top:10px;font-size:13px;opacity:.95}
+.facts{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:0 22px;margin-top:16px;font-size:12.5px}
+.facts div{padding:5px 0;border-top:1px solid rgba(255,255,255,.16)}
+.facts b{display:block;opacity:.7;font-weight:600;font-size:10.5px;text-transform:uppercase;letter-spacing:.3px;margin-bottom:1px}
+h2{font-size:17px;margin:34px 0 10px;color:var(--strong);border-bottom:1px solid var(--line);padding-bottom:5px}
+h3{font-size:14.5px;margin:18px 0 6px;color:var(--strong)}
+.cards{display:grid;grid-template-columns:repeat(6,1fr);gap:10px;margin:14px 0}
+.tile{border-radius:var(--r);padding:12px 8px;text-align:center}
+.tile .n{font-size:24px;font-weight:800;line-height:1}
+.tile .l{font-size:10.5px;text-transform:uppercase;letter-spacing:.3px;margin-top:5px}
+.tile.sev{color:var(--on);background:var(--c,var(--info))}.tile.sev .l{color:rgba(255,255,255,.85)}
+table{border-collapse:collapse;width:100%;margin:8px 0;font-size:13px}
+th,td{border:1px solid var(--line);padding:6px 9px;text-align:left;vertical-align:top}
+th{background:var(--panel);font-size:11px;text-transform:uppercase;letter-spacing:.3px;color:var(--mid)}
+tr:nth-child(even) td{background:var(--zebra)}
+.sev,.pill{display:inline-block;font-weight:700;padding:1px 8px;border-radius:999px;font-size:11px;background:var(--c,var(--info));color:var(--o,var(--on));white-space:nowrap}
+.CRITICAL{--c:var(--crit);--o:var(--on)}.HIGH{--c:var(--high);--o:var(--on)}.MEDIUM{--c:var(--med);--o:var(--on)}.LOW{--c:var(--low);--o:var(--on)}.INFO{--c:var(--info);--o:var(--on)}.KEV{--c:#7C2D12;--o:#fff}
+.chips{margin:6px 0}
+.chip{display:inline-block;border:1px solid var(--line);border-radius:999px;padding:1px 9px;font-size:11px;color:var(--mid);margin:0 5px 5px 0;background:var(--panel)}
+.vuln{border:1px solid var(--line);border-left:5px solid var(--c,var(--info));border-radius:var(--r);padding:12px 16px;margin:14px 0;background:#fff}
+.vuln.CRITICAL{--c:var(--crit)}.vuln.HIGH{--c:var(--high)}.vuln.MEDIUM{--c:var(--med)}.vuln.LOW{--c:var(--low)}.vuln.INFO{--c:var(--info)}
+.vuln h3{display:flex;align-items:center;gap:9px;font-size:15px;margin:2px 0 4px}
+.vuln .desc{color:var(--mid);margin:8px 0}
+.fix{background:var(--panel);border-radius:6px;padding:8px 11px;margin:8px 0;font-size:13px}
+.host{border:1px solid var(--line);border-radius:var(--r);padding:10px 14px;margin:10px 0}
+.host h3{display:flex;gap:9px;align-items:center;margin:2px 0 6px}
+.mut{color:var(--dim);font-size:12px;font-weight:400}
+.ev{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;color:var(--mid);white-space:pre-wrap;word-break:break-word}
+.foot{margin-top:40px;padding-top:14px;border-top:1px solid var(--line);color:var(--dim);font-size:12px}
+@media print{
+  .hero{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+  .vuln,.tile,.sev,.pill,th,tr:nth-child(even) td{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+  body{font-size:12px}
+  .vuln,.host,section{break-inside:avoid}
+  @page{margin:14mm}
+}
+"#;
+
+const REPORT_METHOD: &str = "<p class=\"mut\">SherSec performs a non-intrusive assessment. Hosts are discovered with a TCP connect sweep (which also fills the local ARP table); open ports are confirmed with a full TCP connect; service banners are read passively; and a set of read-only service probes (HTTP, SSH key-exchange, SMB and RDP negotiation, SNMP, and Redis/Memcached/Elasticsearch/Docker status) collect configuration facts. Findings come from matching those banners and facts against SherSec's rule set and version database. No credentials are used, no exploit is attempted, and nothing is written to any target. TLS certificate inspection and credentialed checks are out of scope for this build. Treat version-derived findings as indicative: distributions often back-port security fixes without raising the reported version, so confirm before acting.</p>";
+
 fn report_html(r: &Record) -> String {
     let c = counts(&r.hosts);
-    let mut h = String::new();
-    h.push_str("<!doctype html><html><head><meta charset=\"utf-8\"><title>SherSec report</title><style>");
-    h.push_str("body{font:14px/1.5 system-ui,Segoe UI,Roboto,sans-serif;max-width:900px;margin:24px auto;padding:0 16px;color:#111}");
-    h.push_str("h1{font-size:20px}h2{font-size:16px;border-bottom:1px solid #ccc;padding-bottom:4px;margin-top:28px}");
-    h.push_str("table{border-collapse:collapse;width:100%;margin:8px 0}th,td{border:1px solid #ddd;padding:5px 8px;text-align:left;font-size:13px}");
-    h.push_str(".sev{font-weight:700;padding:1px 6px;border-radius:4px;color:#fff;font-size:11px}");
-    h.push_str(".CRITICAL{background:#b4232a}.HIGH{background:#d33}.MEDIUM{background:#c90;color:#000}.LOW{background:#38f}.INFO{background:#777}");
-    h.push_str(".ev{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:#444;white-space:pre-wrap}</style></head><body>");
-    h.push_str("<h1>SherSec scan report</h1>");
-    h.push_str(&format!(
-        "<p><b>Network:</b> {}<br><b>Scope:</b> {}<br><b>Policy:</b> {}<br><b>Devices:</b> {} · <b>Open ports:</b> {}</p>",
-        html_escape(&r.net.label),
-        html_escape(&r.range.clone().or(r.net.cidr.clone()).unwrap_or_default()),
-        template_name(&r.policy),
-        r.hosts.len(),
-        port_count(&r.hosts)
-    ));
-    h.push_str(&format!(
-        "<p>Findings: <span class=\"sev CRITICAL\">{}</span> <span class=\"sev HIGH\">{}</span> <span class=\"sev MEDIUM\">{}</span> <span class=\"sev LOW\">{}</span> <span class=\"sev INFO\">{}</span> · {} known-exploited</p>",
-        c[Severity::Critical as usize], c[Severity::High as usize], c[Severity::Medium as usize], c[Severity::Low as usize], c[Severity::Info as usize], kev_count(&r.hosts)
-    ));
-    h.push_str("<h2>Findings</h2>");
     let issues = issues_json(&r.hosts);
+    let he = |s: &str| html_escape(s);
+    let with_findings = r.hosts.iter().filter(|h| !h.findings.is_empty()).count();
+    let rating = if c[Severity::Critical as usize] > 0 {
+        "CRITICAL"
+    } else if c[Severity::High as usize] > 0 {
+        "HIGH"
+    } else if c[Severity::Medium as usize] > 0 {
+        "MEDIUM"
+    } else if c[Severity::Low as usize] > 0 {
+        "LOW"
+    } else {
+        "NO SIGNIFICANT FINDINGS"
+    };
+    let version = env!("CARGO_PKG_VERSION");
+
+    let mut h = String::new();
+    h.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">");
+    h.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
+    h.push_str(&format!("<title>SherSec report · {}</title>", he(&r.net.label)));
+    h.push_str("<style>");
+    h.push_str(REPORT_CSS);
+    h.push_str("</style></head><body>");
+
+    // Hero + facts grid
+    h.push_str("<header class=\"hero\"><div class=\"wrap\">");
+    h.push_str("<div class=\"brand\">SherSec</div>");
+    h.push_str("<h1>Network security assessment</h1>");
+    h.push_str("<div class=\"tag\">Non-intrusive discovery &amp; vulnerability review</div>");
+    h.push_str(&format!("<div class=\"meta\">Overall rating: <b>{rating}</b></div>"));
+    h.push_str("<div class=\"facts\">");
+    let fact = |k: &str, v: &str| format!("<div><b>{k}</b>{}</div>", html_escape(v));
+    h.push_str(&fact("Case", &file_stamp(r.started)));
+    h.push_str(&fact("Network", &r.net.label));
+    h.push_str(&fact("Subnet", r.net.cidr.as_deref().unwrap_or("—")));
+    if let Some(rg) = &r.range {
+        h.push_str(&fact("Range", rg));
+    }
+    h.push_str(&fact("Scan started", &human_dt(r.started)));
+    h.push_str(&fact("Scan completed", &human_dt(if r.duration > 0 { r.started + r.duration } else { 0 })));
+    h.push_str(&fact("Duration", &dur_human(r.duration)));
+    h.push_str(&fact("Policy", template_name(&r.policy)));
+    h.push_str(&fact("Devices", &format!("{} found · {} with findings", r.hosts.len(), with_findings)));
+    h.push_str(&fact("Open ports", &port_count(&r.hosts).to_string()));
+    h.push_str(&fact("Report generated", &human_dt(now_ms())));
+    h.push_str("</div></div></header>");
+
+    h.push_str("<main class=\"wrap\">");
+
+    // Executive summary tiles
+    h.push_str("<h2>Executive summary</h2><div class=\"cards\">");
+    let tile = |sev: &str, n: usize, label: &str| {
+        format!("<div class=\"tile sev {sev}\"><div class=\"n\">{n}</div><div class=\"l\">{label}</div></div>")
+    };
+    h.push_str(&tile("CRITICAL", c[Severity::Critical as usize], "Critical"));
+    h.push_str(&tile("HIGH", c[Severity::High as usize], "High"));
+    h.push_str(&tile("MEDIUM", c[Severity::Medium as usize], "Medium"));
+    h.push_str(&tile("LOW", c[Severity::Low as usize], "Low"));
+    h.push_str(&tile("INFO", c[Severity::Info as usize], "Info"));
+    h.push_str(&tile("KEV", kev_count(&r.hosts), "Known-exploited"));
+    h.push_str("</div>");
+
+    // Top risks
+    let top: Vec<&Value> = issues.iter().filter(|i| i["severity"].as_str() != Some("INFO")).take(10).collect();
+    if !top.is_empty() {
+        h.push_str("<h3>Top risks</h3><table><tr><th>Severity</th><th>Finding</th><th>Devices</th><th>CVSS</th><th>KEV</th><th>Priority</th></tr>");
+        for i in &top {
+            let sev = i["severity"].as_str().unwrap_or("INFO");
+            h.push_str(&format!(
+                "<tr><td><span class=\"sev {sev}\">{sev}</span></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.1}</td></tr>",
+                he(i["title"].as_str().unwrap_or("")),
+                i["hostCount"].as_u64().unwrap_or(0),
+                i["cvss"].as_f64().map(|v| format!("{v:.1}")).unwrap_or_else(|| "—".into()),
+                if i["kev"].as_bool().unwrap_or(false) { "Yes" } else { "—" },
+                i["priority"].as_f64().unwrap_or(0.0),
+            ));
+        }
+        h.push_str("</table>");
+    }
+
+    // Most exposed devices
+    let mut exposed: Vec<&Host> = r.hosts.iter().filter(|h| !h.findings.is_empty()).collect();
+    exposed.sort_by(|a, b| b.score().partial_cmp(&a.score()).unwrap_or(std::cmp::Ordering::Equal));
+    if !exposed.is_empty() {
+        h.push_str("<h3>Most exposed devices</h3><table><tr><th>Device</th><th>Type</th><th>Findings</th><th>Worst</th><th>Score</th></tr>");
+        for host in exposed.iter().take(10) {
+            let worst = host.worst().map(|s| s.name()).unwrap_or("—");
+            let wc = if worst == "—" { "INFO" } else { worst };
+            h.push_str(&format!(
+                "<tr><td>{}<div class=\"mut\">{}</div></td><td>{}</td><td>{}</td><td><span class=\"sev {wc}\">{worst}</span></td><td>{:.1}</td></tr>",
+                he(&host.ip),
+                he(&host_name(host)),
+                he(classify::type_meta(&host.kind).0),
+                host.findings.len(),
+                host.score(),
+            ));
+        }
+        h.push_str("</table>");
+    }
+
+    // Remediation plan
+    let fixes: Vec<&Value> = issues
+        .iter()
+        .filter(|i| i["solution"].as_str().map(|s| !s.is_empty()).unwrap_or(false) && i["severity"].as_str() != Some("INFO"))
+        .collect();
+    if !fixes.is_empty() {
+        h.push_str("<h2>Remediation plan</h2><table><tr><th>#</th><th>Severity</th><th>Action</th><th>Addresses</th></tr>");
+        for (n, i) in fixes.iter().enumerate() {
+            let sev = i["severity"].as_str().unwrap_or("INFO");
+            h.push_str(&format!(
+                "<tr><td>{}</td><td><span class=\"sev {sev}\">{sev}</span></td><td>{}</td><td>{} <span class=\"mut\">({} device(s))</span></td></tr>",
+                n + 1,
+                he(i["solution"].as_str().unwrap_or("")),
+                he(i["title"].as_str().unwrap_or("")),
+                i["hostCount"].as_u64().unwrap_or(0),
+            ));
+        }
+        h.push_str("</table>");
+    }
+
+    // Findings by vulnerability
+    h.push_str("<h2>Findings by vulnerability</h2>");
     if issues.is_empty() {
-        h.push_str("<p>No findings.</p>");
+        h.push_str("<p class=\"mut\">No findings.</p>");
     }
     for i in &issues {
         let sev = i["severity"].as_str().unwrap_or("INFO");
         h.push_str(&format!(
-            "<div style=\"margin:14px 0\"><span class=\"sev {}\">{}</span> <b>{}</b>",
-            sev, sev, html_escape(i["title"].as_str().unwrap_or(""))
+            "<section class=\"vuln {sev}\"><h3><span class=\"sev {sev}\">{sev}</span> {}</h3>",
+            he(i["title"].as_str().unwrap_or(""))
         ));
+        h.push_str("<div class=\"chips\">");
+        if let Some(fam) = i["familyLabel"].as_str() {
+            if !fam.is_empty() {
+                h.push_str(&format!("<span class=\"chip\">{}</span>", he(fam)));
+            }
+        }
+        if let Some(v) = i["cvss"].as_f64() {
+            h.push_str(&format!("<span class=\"chip\">CVSS {v:.1}</span>"));
+        }
+        if i["kev"].as_bool().unwrap_or(false) {
+            h.push_str("<span class=\"chip\">Known-exploited (KEV)</span>");
+        }
+        if let Some(e) = i["epss"].as_f64() {
+            h.push_str(&format!("<span class=\"chip\">EPSS {:.1}%</span>", e * 100.0));
+        }
+        h.push_str(&format!("<span class=\"chip\">Priority {:.1}</span>", i["priority"].as_f64().unwrap_or(0.0)));
+        h.push_str(&format!("<span class=\"chip\">{} device(s)</span>", i["hostCount"].as_u64().unwrap_or(0)));
+        h.push_str(&format!(
+            "<span class=\"chip\">{}</span>",
+            if i["confirmed"].as_bool().unwrap_or(false) { "Confirmed" } else { "Needs verification" }
+        ));
+        h.push_str("</div>");
         if let Some(d) = i["detail"].as_str() {
-            h.push_str(&format!("<p>{}</p>", html_escape(d)));
+            if !d.is_empty() {
+                h.push_str(&format!("<div class=\"desc\">{}</div>", he(d)));
+            }
         }
         if let Some(s) = i["solution"].as_str() {
-            h.push_str(&format!("<p><b>Fix:</b> {}</p>", html_escape(s)));
+            if !s.is_empty() {
+                h.push_str(&format!("<div class=\"fix\"><b>Remediation:</b> {}</div>", he(s)));
+            }
+        }
+        if let Some(cves) = i["cves"].as_array() {
+            if !cves.is_empty() {
+                let links: Vec<String> = cves
+                    .iter()
+                    .filter_map(|x| x.as_str())
+                    .map(|cve| format!("<a href=\"https://nvd.nist.gov/vuln/detail/{}\">{}</a>", he(cve), he(cve)))
+                    .collect();
+                h.push_str(&format!("<div class=\"mut\">References: {}</div>", links.join(" · ")));
+            }
+        }
+        if let Some(sa) = i["seeAlso"].as_array() {
+            if !sa.is_empty() {
+                let links: Vec<String> = sa
+                    .iter()
+                    .filter_map(|x| x.as_str())
+                    .map(|u| format!("<a href=\"{}\">{}</a>", he(u), he(u)))
+                    .collect();
+                h.push_str(&format!("<div class=\"mut\">See also: {}</div>", links.join(" · ")));
+            }
         }
         if let Some(items) = i["items"].as_array() {
-            h.push_str("<table><tr><th>Device</th><th>Port</th><th>Evidence</th></tr>");
-            for it in items {
+            if !items.is_empty() {
+                h.push_str("<table><tr><th>Device</th><th>Port</th><th>Evidence</th></tr>");
+                for it in items {
+                    let port = it["port"].as_u64().map(|p| p.to_string()).unwrap_or_default();
+                    h.push_str(&format!(
+                        "<tr><td>{} <span class=\"mut\">{}</span></td><td>{}</td><td class=\"ev\">{}</td></tr>",
+                        he(it["ip"].as_str().unwrap_or("")),
+                        he(it["name"].as_str().unwrap_or("")),
+                        port,
+                        he(it["evidence"].as_str().unwrap_or(""))
+                    ));
+                }
+                h.push_str("</table>");
+            }
+        }
+        h.push_str("</section>");
+    }
+
+    // Findings by device
+    let mut hosts_sorted = r.hosts.clone();
+    hosts_sorted.sort_by_key(|x| x.ip_sort_key());
+    if hosts_sorted.iter().any(|x| !x.findings.is_empty()) {
+        h.push_str("<h2>Findings by device</h2>");
+        for host in &hosts_sorted {
+            if host.findings.is_empty() {
+                continue;
+            }
+            let worst = host.worst().map(|s| s.name()).unwrap_or("INFO");
+            h.push_str(&format!(
+                "<section class=\"host\"><h3>{} <span class=\"mut\">{}</span> <span class=\"sev {worst}\">{worst}</span></h3>",
+                he(&host.ip),
+                he(&host_name(host))
+            ));
+            let mut fs = host.findings.clone();
+            fs.sort_by(|a, b| b.severity.cmp(&a.severity));
+            h.push_str("<table><tr><th>Severity</th><th>Finding</th><th>Port</th><th>Evidence</th></tr>");
+            for f in &fs {
+                let s = f.severity.name();
                 h.push_str(&format!(
-                    "<tr><td>{} ({})</td><td>{}</td><td class=\"ev\">{}</td></tr>",
-                    html_escape(it["ip"].as_str().unwrap_or("")),
-                    html_escape(it["name"].as_str().unwrap_or("")),
-                    it["port"].as_u64().map(|p| p.to_string()).unwrap_or_default(),
-                    html_escape(it["evidence"].as_str().unwrap_or(""))
+                    "<tr><td><span class=\"sev {s}\">{s}</span></td><td>{}</td><td>{}</td><td class=\"ev\">{}</td></tr>",
+                    he(&f.title),
+                    f.port.map(|p| p.to_string()).unwrap_or_default(),
+                    he(f.evidence.as_deref().unwrap_or(""))
                 ));
             }
-            h.push_str("</table>");
+            h.push_str("</table></section>");
         }
-        h.push_str("</div>");
     }
+
+    // Device inventory
     h.push_str("<h2>Device inventory</h2><table><tr><th>IP</th><th>Name</th><th>Type</th><th>MAC</th><th>Vendor</th><th>OS</th><th>Open ports</th><th>Risk</th></tr>");
-    let mut hosts = r.hosts.clone();
-    hosts.sort_by_key(|x| x.ip_sort_key());
-    for host in &hosts {
+    for host in &hosts_sorted {
         let ports: Vec<String> = host.open_ports.iter().map(|p| p.port.to_string()).collect();
         h.push_str(&format!(
             "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            html_escape(&host.ip),
-            html_escape(&host_name(host)),
-            classify::type_meta(&host.kind).0,
-            html_escape(host.mac.as_deref().unwrap_or("")),
-            html_escape(host.vendor.as_deref().unwrap_or("")),
-            html_escape(host.os.as_deref().unwrap_or("")),
+            he(&host.ip),
+            he(&host_name(host)),
+            he(classify::type_meta(&host.kind).0),
+            he(host.mac.as_deref().unwrap_or("")),
+            he(host.vendor.as_deref().unwrap_or("")),
+            he(host.os.as_deref().unwrap_or("")),
             ports.join(" "),
-            host.worst().map(|s| s.name()).unwrap_or("")
+            host.worst().map(|s| s.name()).unwrap_or("—")
         ));
     }
-    h.push_str("</table><p style=\"color:#777;font-size:12px;margin-top:24px\">Non-intrusive safe checks only. Version matches may be back-ported — verify before acting.</p></body></html>");
+    h.push_str("</table>");
+
+    // Scope & method
+    h.push_str("<h2>Scope &amp; method</h2>");
+    h.push_str(&format!(
+        "<p class=\"mut\">Policy <b>{}</b> · target {} · {} host(s) scanned over {}.</p>",
+        template_name(&r.policy),
+        he(&r.range.clone().or_else(|| r.net.cidr.clone()).unwrap_or_else(|| r.net.label.clone())),
+        r.hosts.len(),
+        dur_human(r.duration)
+    ));
+    h.push_str(REPORT_METHOD);
+
+    h.push_str(&format!(
+        "<div class=\"foot\">SherSec {version} · report generated {} · Non-intrusive safe checks only.</div>",
+        human_dt(now_ms())
+    ));
+
+    h.push_str("</main></body></html>");
     h
 }
 
@@ -1267,7 +1563,9 @@ fn open_browser(url: &str) {
 }
 
 pub fn serve(port: u16, spec: &Option<String>, opts: ScanOpts, open: bool) -> std::io::Result<()> {
-    let db = Arc::new(vuln::VulnDb::parse(crate::VULNDB).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("vulndb: {e}")))?);
+    let (db0, db_src) = vuln::load_db(opts.vulndb.as_deref());
+    eprintln!("Vulnerability database: {db_src}");
+    let db = Arc::new(db0);
     let net = build_net(spec);
     let app = App {
         net,

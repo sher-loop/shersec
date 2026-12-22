@@ -8,6 +8,8 @@ mod arp;
 mod classify;
 mod model;
 mod pdf;
+mod plugins;
+mod probes;
 mod scan;
 mod subnet;
 mod vuln;
@@ -32,6 +34,8 @@ pub const TOP_PORTS: &[u16] = &[
     5900, 5984, 6000, 6379, 6443, 6667, 7000, 7001, 7070, 7547, 7777, 8000, 8008, 8009, 8010, 8042, 8080,
     8081, 8088, 8089, 8140, 8181, 8200, 8291, 8443, 8530, 8728, 8765, 8800, 8880, 8888, 9000, 9042, 9080,
     9090, 9100, 9200, 9300, 9418, 9999, 10000, 10250, 10443, 11211, 15672, 27017, 32400, 49152, 50000, 62078,
+    // added for plugin-engine parity (databases, IoT/cameras, remote access, network gear)
+    502, 512, 623, 2323, 2379, 4786, 5800, 5901, 5902, 5985, 6001, 8554, 27018, 34567, 37777,
 ];
 
 pub struct Opts {
@@ -43,6 +47,7 @@ pub struct Opts {
     use_arp: bool,
     no_open: bool,
     cli: bool,
+    vulndb: Option<String>,
 }
 
 fn now_ms() -> u64 {
@@ -59,6 +64,7 @@ fn parse_args() -> Result<Opts, String> {
         use_arp: true,
         no_open: false,
         cli: false,
+        vulndb: None,
     };
     let mut it = std::env::args().skip(1).peekable();
     while let Some(a) = it.next() {
@@ -73,6 +79,7 @@ fn parse_args() -> Result<Opts, String> {
                 o.serve = Some(port.unwrap_or(8787));
             }
             "--json" => o.json = Some(it.next().ok_or("--json needs a file path")?),
+            "--vulndb" => o.vulndb = Some(it.next().ok_or("--vulndb needs a file path")?),
             "--timeout" => o.timeout = Duration::from_millis(it.next().and_then(|v| v.parse().ok()).ok_or("--timeout needs milliseconds")?),
             "--workers" => o.workers = it.next().and_then(|v| v.parse().ok()).ok_or("--workers needs a number")?,
             "--no-arp" => o.use_arp = false,
@@ -109,8 +116,14 @@ OPTIONS:
   --timeout MS     per-connection timeout in ms (default 900)
   --workers N      concurrent probes (default 400)
   --no-arp         do not read the ARP table
+  --vulndb FILE    use this vulnerability database instead of the built-in one
   -V, --version    print version
   -h, --help       this help
+
+VULNERABILITY DATABASE:
+  The built-in database is used unless a vulndb.json sits next to the executable or in
+  the working directory, or --vulndb names one. Drop in a newer vulndb.json (for example
+  one exported from the phone app) to update detection without rebuilding.
 
 Non-intrusive: no logins, no password guessing, no exploitation."
     )
@@ -174,7 +187,7 @@ fn run_scan(o: &Opts) -> Result<ScanResult, String> {
     alive.sort_unstable();
     progress(&format!("{} host(s) up; scanning services", alive.len()));
 
-    let db = vuln::VulnDb::parse(VULNDB).map_err(|e| format!("vulndb: {e}"))?;
+    let (db, db_src) = vuln::load_db(o.vulndb.as_deref());
     let arp = if o.use_arp { arp::table() } else { HashMap::new() };
 
     // One wide connect scan over all alive hosts and the top ports, then banners for the open ones.
@@ -196,6 +209,7 @@ fn run_scan(o: &Opts) -> Result<ScanResult, String> {
                 Port { port: p, service: vuln::service_name(p).to_string(), banner, product: None }
             })
             .collect();
+        probes::probe_host(&mut h, o.timeout, true);
         h.kind = classify::device_type(&h);
         db.assess(&mut h);
         hosts.push(h);
@@ -211,7 +225,7 @@ fn run_scan(o: &Opts) -> Result<ScanResult, String> {
         hosts,
     })
     .map(|r| {
-        progress(&format!("Done in {:.1}s · {} host(s) · db {} products", clock.elapsed().as_secs_f32(), r.hosts.len(), db.product_count()));
+        progress(&format!("Done in {:.1}s · {} host(s) · db {}", clock.elapsed().as_secs_f32(), r.hosts.len(), db_src));
         r
     })
 }
@@ -279,7 +293,7 @@ fn main() {
         }
     };
 
-    let opts = web::ScanOpts { timeout: o.timeout, workers: o.workers, use_arp: o.use_arp };
+    let opts = web::ScanOpts { timeout: o.timeout, workers: o.workers, use_arp: o.use_arp, vulndb: o.vulndb.clone() };
     // Default action is the dashboard; --cli (or --json without --serve) runs a one-off text scan.
     let do_serve = !o.cli && (o.serve.is_some() || o.json.is_none());
     if do_serve {

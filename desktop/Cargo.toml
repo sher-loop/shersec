@@ -1,6 +1,6 @@
 [package]
 name = "sherscan"
-version = "1.7.0"
+version = "1.8.0"
 edition = "2021"
 description = "SherSec desktop — a lightweight LAN scanner and vulnerability assessor for Windows and Linux"
 license = "MIT"
