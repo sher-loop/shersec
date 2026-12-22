@@ -5,7 +5,7 @@
 
 use crate::classify;
 use crate::model::{Finding, Host, Port, Severity};
-use crate::{arp, probes, scan, subnet, vuln};
+use crate::{arp, pdf, probes, scan, subnet, vuln};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -1061,62 +1061,6 @@ fn export_devices(stream: TcpStream, r: &Record, fmt: &str) -> std::io::Result<(
     }
 }
 
-fn report_lines(r: &Record) -> Vec<String> {
-    let c = counts(&r.hosts);
-    let mut lines = vec![
-        "#SherSec scan report".to_string(),
-        format!("Network:   {}", r.net.label),
-        format!("Scope:     {}", r.range.clone().or(r.net.cidr.clone()).unwrap_or_default()),
-        format!("Policy:    {}", template_name(&r.policy)),
-        format!("Devices:   {}   Open ports: {}", r.hosts.len(), port_count(&r.hosts)),
-        format!(
-            "Findings:  {} critical, {} high, {} medium, {} low, {} info   ({} known-exploited)",
-            c[Severity::Critical as usize], c[Severity::High as usize], c[Severity::Medium as usize],
-            c[Severity::Low as usize], c[Severity::Info as usize], kev_count(&r.hosts)
-        ),
-        String::new(),
-    ];
-    let issues = issues_json(&r.hosts);
-    lines.push("#Findings".to_string());
-    if issues.is_empty() {
-        lines.push("No findings.".to_string());
-    }
-    for i in &issues {
-        let sev = i["severity"].as_str().unwrap_or("INFO");
-        let title = i["title"].as_str().unwrap_or("");
-        let hc = i["hostCount"].as_u64().unwrap_or(0);
-        lines.push(format!("[{sev}] {title}  ({hc} device(s))"));
-        if let Some(d) = i["detail"].as_str() {
-            lines.push(format!("   {d}"));
-        }
-        if let Some(s) = i["solution"].as_str() {
-            lines.push(format!("   Fix: {s}"));
-        }
-        if let Some(items) = i["items"].as_array() {
-            for it in items {
-                let ip = it["ip"].as_str().unwrap_or("");
-                let ev = it["evidence"].as_str().unwrap_or("");
-                lines.push(format!("   - {ip}  {ev}"));
-            }
-        }
-        lines.push(String::new());
-    }
-    lines.push("#Device inventory".to_string());
-    let mut hosts = r.hosts.clone();
-    hosts.sort_by_key(|h| h.ip_sort_key());
-    for h in &hosts {
-        let ports: Vec<String> = h.open_ports.iter().map(|p| p.port.to_string()).collect();
-        lines.push(format!(
-            "{:<15} {:<10} {:<20} {}",
-            h.ip,
-            classify::type_meta(&h.kind).0,
-            trunc(&host_name(h), 20),
-            if ports.is_empty() { "-".to_string() } else { ports.join(",") }
-        ));
-    }
-    lines
-}
-
 fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
@@ -1479,6 +1423,473 @@ fn report_html(r: &Record) -> String {
     h
 }
 
+// ----------------------------------------------------------------------------------------------
+// Styled PDF report (matches the Android app's report layout). Drawn on crate::pdf::Pdf.
+
+const PL: f32 = 54.0; // left margin
+const PCW: f32 = 504.0; // content width (PAGE_W - 2*margin)
+const PTOP: f32 = 752.0; // top of a fresh content page
+const PBOT: f32 = 54.0; // bottom margin
+
+const C_ACCENT: [f32; 3] = [0.122, 0.161, 0.216];
+const C_FG: [f32; 3] = [0.133, 0.153, 0.212];
+const C_DIM: [f32; 3] = [0.420, 0.447, 0.502];
+const C_LINE: [f32; 3] = [0.851, 0.863, 0.882];
+const C_PANEL: [f32; 3] = [0.949, 0.953, 0.961];
+const C_ZEBRA: [f32; 3] = [0.976, 0.980, 0.988];
+const C_WHITE: [f32; 3] = [1.0, 1.0, 1.0];
+const C_HTXT: [f32; 3] = [0.82, 0.84, 0.88];
+const C_STRONG: [f32; 3] = [0.043, 0.059, 0.090];
+const C_KEV: [f32; 3] = [0.486, 0.176, 0.071];
+
+fn sev_rgb(name: &str) -> [f32; 3] {
+    match name {
+        "CRITICAL" => [0.706, 0.137, 0.094],
+        "HIGH" => [0.863, 0.408, 0.012],
+        "MEDIUM" => [0.792, 0.541, 0.016],
+        "LOW" => [0.145, 0.388, 0.922],
+        _ => [0.420, 0.447, 0.502],
+    }
+}
+
+fn pdf_need(pdf: &mut pdf::Pdf, y: &mut f32, space: f32) {
+    if *y - space < PBOT {
+        pdf.new_page();
+        *y = PTOP;
+    }
+}
+
+fn clip(s: &str, maxw: f32, size: f32, bold: bool) -> String {
+    if pdf::width(s, size, bold) <= maxw {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    for ch in s.chars() {
+        if pdf::width(&format!("{out}{ch}…"), size, bold) > maxw {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push('…');
+    out
+}
+
+fn pdf_badge(pdf: &mut pdf::Pdf, x: f32, baseline: f32, text: &str, bg: [f32; 3]) -> f32 {
+    let tw = pdf::width(text, 8.0, true);
+    let w = tw + 8.0;
+    pdf.rect(x, baseline - 2.5, w, 12.0, bg);
+    pdf.text(x + 4.0, baseline, 8.0, true, C_WHITE, text);
+    w
+}
+
+fn pdf_para(pdf: &mut pdf::Pdf, y: &mut f32, text: &str, size: f32, bold: bool, color: [f32; 3], x: f32, maxw: f32) {
+    for line in pdf::wrap(text, maxw, size, bold) {
+        pdf_need(pdf, y, size + 3.0);
+        pdf.text(x, *y, size, bold, color, &line);
+        *y -= size + 3.0;
+    }
+}
+
+fn pdf_heading(pdf: &mut pdf::Pdf, y: &mut f32, text: &str) {
+    pdf_need(pdf, y, 36.0);
+    *y -= 10.0;
+    pdf.text(PL, *y, 14.0, true, C_STRONG, text);
+    *y -= 6.0;
+    pdf.hline(PL, *y, PCW, C_LINE);
+    *y -= 16.0;
+}
+
+fn pdf_subheading(pdf: &mut pdf::Pdf, y: &mut f32, text: &str) {
+    pdf_need(pdf, y, 22.0);
+    pdf.text(PL, *y, 11.5, true, C_STRONG, text);
+    *y -= 15.0;
+}
+
+struct PCell {
+    text: String,
+    badge: Option<[f32; 3]>,
+}
+fn pc(s: impl Into<String>) -> PCell {
+    PCell { text: s.into(), badge: None }
+}
+fn pbadge(s: impl Into<String>, c: [f32; 3]) -> PCell {
+    PCell { text: s.into(), badge: Some(c) }
+}
+
+fn pdf_table(pdf: &mut pdf::Pdf, y: &mut f32, cols: &[(&str, f32)], rows: Vec<Vec<PCell>>) {
+    let pad = 4.0;
+    let lh = 11.5;
+    let size = 8.5;
+    let header = |pdf: &mut pdf::Pdf, y: &mut f32| {
+        let hh = 15.0;
+        pdf.rect(PL, *y - hh + 4.0, PCW, hh, C_PANEL);
+        let mut x = PL;
+        for (name, w) in cols {
+            pdf.text(x + pad, *y, 8.0, true, C_DIM, &name.to_uppercase());
+            x += w;
+        }
+        *y -= hh;
+    };
+    pdf_need(pdf, y, 34.0);
+    header(pdf, y);
+    for (ri, row) in rows.iter().enumerate() {
+        let mut cell_lines: Vec<Vec<String>> = Vec::new();
+        let mut maxlines = 1usize;
+        for (ci, cell) in row.iter().enumerate() {
+            let w = cols[ci].1 - 2.0 * pad;
+            let lines = if cell.badge.is_some() {
+                vec![cell.text.clone()]
+            } else {
+                pdf::wrap(&cell.text, w, size, false)
+            };
+            maxlines = maxlines.max(lines.len());
+            cell_lines.push(lines);
+        }
+        let rowh = maxlines as f32 * lh + 6.0;
+        if *y - rowh < PBOT {
+            pdf.new_page();
+            *y = PTOP;
+            header(pdf, y);
+        }
+        if ri % 2 == 1 {
+            pdf.rect(PL, *y - rowh + 4.0, PCW, rowh, C_ZEBRA);
+        }
+        let top = *y;
+        let mut x = PL;
+        for (ci, lines) in cell_lines.iter().enumerate() {
+            let cell = &row[ci];
+            if let Some(bg) = cell.badge {
+                pdf_badge(pdf, x + pad, top, &cell.text, bg);
+            } else {
+                let mut yy = top;
+                for ln in lines {
+                    pdf.text(x + pad, yy, size, false, C_FG, &clip(ln, cols[ci].1 - 2.0 * pad, size, false));
+                    yy -= lh;
+                }
+            }
+            x += cols[ci].1;
+        }
+        *y -= rowh;
+        pdf.hline(PL, *y + 2.0, PCW, C_LINE);
+    }
+    *y -= 10.0;
+}
+
+fn report_pdf(r: &Record) -> Vec<u8> {
+    let c = counts(&r.hosts);
+    let issues = issues_json(&r.hosts);
+    let with_findings = r.hosts.iter().filter(|h| !h.findings.is_empty()).count();
+    let rating = if c[Severity::Critical as usize] > 0 {
+        "CRITICAL"
+    } else if c[Severity::High as usize] > 0 {
+        "HIGH"
+    } else if c[Severity::Medium as usize] > 0 {
+        "MEDIUM"
+    } else if c[Severity::Low as usize] > 0 {
+        "LOW"
+    } else {
+        "NO SIGNIFICANT FINDINGS"
+    };
+
+    let mut pdf = pdf::Pdf::new();
+
+    // Hero band
+    pdf.rect(0.0, pdf::PAGE_H - 118.0, pdf::PAGE_W, 118.0, C_ACCENT);
+    pdf.text(PL, pdf::PAGE_H - 42.0, 10.5, true, C_HTXT, "SHERSEC");
+    pdf.text(PL, pdf::PAGE_H - 66.0, 20.0, true, C_WHITE, "Network security assessment");
+    pdf.text(PL, pdf::PAGE_H - 84.0, 10.0, false, C_HTXT, "Non-intrusive discovery & vulnerability review");
+    pdf.text(PL, pdf::PAGE_H - 104.0, 10.5, true, C_WHITE, &format!("Overall rating: {rating}"));
+    let mut y = pdf::PAGE_H - 118.0 - 26.0;
+
+    // Facts grid (two columns)
+    let completed = if r.duration > 0 { human_dt(r.started + r.duration) } else { "—".to_string() };
+    let subnet = r.net.cidr.clone().unwrap_or_else(|| "—".to_string());
+    let devices = format!("{} found · {} with findings", r.hosts.len(), with_findings);
+    let ports = port_count(&r.hosts).to_string();
+    let generated = human_dt(now_ms());
+    let started = human_dt(r.started);
+    let duration = dur_human(r.duration);
+    let case = file_stamp(r.started);
+    let policy = template_name(&r.policy).to_string();
+    let mut facts: Vec<(&str, &str)> = vec![
+        ("Case", &case),
+        ("Network", &r.net.label),
+        ("Subnet", &subnet),
+        ("Policy", &policy),
+        ("Scan started", &started),
+        ("Scan completed", &completed),
+        ("Duration", &duration),
+        ("Open ports", &ports),
+        ("Devices", &devices),
+        ("Report generated", &generated),
+    ];
+    if let Some(rg) = &r.range {
+        facts.insert(4, ("Range", rg));
+    }
+    let colw = PCW / 2.0;
+    for (i, (k, v)) in facts.iter().enumerate() {
+        if i % 2 == 0 && i > 0 {
+            y -= 30.0;
+        }
+        let x = PL + (i % 2) as f32 * colw;
+        pdf.text(x, y, 7.5, true, C_DIM, &k.to_uppercase());
+        pdf.text(x, y - 12.0, 10.0, false, C_FG, &clip(v, colw - 14.0, 10.0, false));
+    }
+    y -= 44.0;
+
+    // Executive summary tiles
+    pdf_heading(&mut pdf, &mut y, "Executive summary");
+    let gap = 8.0;
+    let tw = (PCW - gap * 5.0) / 6.0;
+    let th = 46.0;
+    pdf_need(&mut pdf, &mut y, th + 8.0);
+    let tiles: [(&str, usize, &str, [f32; 3]); 6] = [
+        ("CRITICAL", c[Severity::Critical as usize], "Critical", sev_rgb("CRITICAL")),
+        ("HIGH", c[Severity::High as usize], "High", sev_rgb("HIGH")),
+        ("MEDIUM", c[Severity::Medium as usize], "Medium", sev_rgb("MEDIUM")),
+        ("LOW", c[Severity::Low as usize], "Low", sev_rgb("LOW")),
+        ("INFO", c[Severity::Info as usize], "Info", sev_rgb("INFO")),
+        ("KEV", kev_count(&r.hosts), "Known-expl.", C_KEV),
+    ];
+    for (i, (_s, n, label, color)) in tiles.iter().enumerate() {
+        let x = PL + i as f32 * (tw + gap);
+        pdf.rect(x, y - th, tw, th, *color);
+        let num = n.to_string();
+        pdf.text(x + (tw - pdf::width(&num, 18.0, true)) / 2.0, y - 22.0, 18.0, true, C_WHITE, &num);
+        pdf.text(x + (tw - pdf::width(label, 7.0, false)) / 2.0, y - 37.0, 7.0, false, [0.92, 0.93, 0.95], label);
+    }
+    y -= th + 16.0;
+
+    // Top risks
+    let top: Vec<&Value> = issues.iter().filter(|i| i["severity"].as_str() != Some("INFO")).take(8).collect();
+    if !top.is_empty() {
+        pdf_subheading(&mut pdf, &mut y, "Top risks");
+        let rows: Vec<Vec<PCell>> = top
+            .iter()
+            .map(|i| {
+                let sev = i["severity"].as_str().unwrap_or("INFO");
+                vec![
+                    pbadge(sev, sev_rgb(sev)),
+                    pc(i["title"].as_str().unwrap_or("")),
+                    pc(i["hostCount"].as_u64().unwrap_or(0).to_string()),
+                    pc(i["cvss"].as_f64().map(|v| format!("{v:.1}")).unwrap_or_else(|| "—".into())),
+                    pc(if i["kev"].as_bool().unwrap_or(false) { "Yes" } else { "—" }),
+                ]
+            })
+            .collect();
+        pdf_table(&mut pdf, &mut y, &[("Severity", 70.0), ("Finding", 300.0), ("Devices", 52.0), ("CVSS", 42.0), ("KEV", 40.0)], rows);
+    }
+
+    // Most exposed devices
+    let mut exposed: Vec<&Host> = r.hosts.iter().filter(|h| !h.findings.is_empty()).collect();
+    exposed.sort_by(|a, b| b.score().partial_cmp(&a.score()).unwrap_or(std::cmp::Ordering::Equal));
+    if !exposed.is_empty() {
+        pdf_subheading(&mut pdf, &mut y, "Most exposed devices");
+        let rows: Vec<Vec<PCell>> = exposed
+            .iter()
+            .take(8)
+            .map(|h| {
+                let worst = h.worst().map(|s| s.name()).unwrap_or("INFO");
+                vec![
+                    pc(h.ip.clone()),
+                    pc(host_name(h)),
+                    pc(classify::type_meta(&h.kind).0),
+                    pc(h.findings.len().to_string()),
+                    pbadge(worst, sev_rgb(worst)),
+                    pc(format!("{:.1}", h.score())),
+                ]
+            })
+            .collect();
+        pdf_table(
+            &mut pdf,
+            &mut y,
+            &[("IP", 96.0), ("Name", 170.0), ("Type", 80.0), ("Findings", 52.0), ("Worst", 64.0), ("Score", 42.0)],
+            rows,
+        );
+    }
+
+    // Remediation plan
+    let fixes: Vec<&Value> = issues
+        .iter()
+        .filter(|i| i["solution"].as_str().map(|s| !s.is_empty()).unwrap_or(false) && i["severity"].as_str() != Some("INFO"))
+        .collect();
+    if !fixes.is_empty() {
+        pdf_heading(&mut pdf, &mut y, "Remediation plan");
+        let rows: Vec<Vec<PCell>> = fixes
+            .iter()
+            .enumerate()
+            .map(|(n, i)| {
+                let sev = i["severity"].as_str().unwrap_or("INFO");
+                vec![
+                    pc((n + 1).to_string()),
+                    pbadge(sev, sev_rgb(sev)),
+                    pc(i["solution"].as_str().unwrap_or("")),
+                    pc(i["title"].as_str().unwrap_or("")),
+                ]
+            })
+            .collect();
+        pdf_table(&mut pdf, &mut y, &[("#", 24.0), ("Severity", 68.0), ("Action", 250.0), ("Addresses", 162.0)], rows);
+    }
+
+    // Findings by vulnerability
+    pdf_heading(&mut pdf, &mut y, "Findings by vulnerability");
+    if issues.is_empty() {
+        pdf_para(&mut pdf, &mut y, "No findings.", 10.0, false, C_DIM, PL, PCW);
+    }
+    for i in &issues {
+        let sev = i["severity"].as_str().unwrap_or("INFO");
+        let color = sev_rgb(sev);
+        pdf_need(&mut pdf, &mut y, 48.0);
+        // title row: severity bar + badge + title
+        let title = i["title"].as_str().unwrap_or("");
+        pdf.rect(PL, y - 4.0, 3.0, 16.0, color);
+        let bw = pdf_badge(&mut pdf, PL + 8.0, y, sev, color);
+        pdf.text(PL + 8.0 + bw + 6.0, y, 12.0, true, C_STRONG, &clip(title, PCW - bw - 24.0, 12.0, true));
+        y -= 16.0;
+        // chips line
+        let mut chips: Vec<String> = Vec::new();
+        if let Some(f) = i["familyLabel"].as_str() {
+            if !f.is_empty() {
+                chips.push(f.to_string());
+            }
+        }
+        if let Some(v) = i["cvss"].as_f64() {
+            chips.push(format!("CVSS {v:.1}"));
+        }
+        if i["kev"].as_bool().unwrap_or(false) {
+            chips.push("Known-exploited (KEV)".into());
+        }
+        if let Some(e) = i["epss"].as_f64() {
+            chips.push(format!("EPSS {:.1}%", e * 100.0));
+        }
+        chips.push(format!("Priority {:.1}", i["priority"].as_f64().unwrap_or(0.0)));
+        chips.push(format!("{} device(s)", i["hostCount"].as_u64().unwrap_or(0)));
+        chips.push(if i["confirmed"].as_bool().unwrap_or(false) { "Confirmed".into() } else { "Needs verification".into() });
+        pdf_para(&mut pdf, &mut y, &chips.join("   ·   "), 8.5, false, C_DIM, PL + 8.0, PCW - 8.0);
+        y -= 2.0;
+        if let Some(d) = i["detail"].as_str() {
+            if !d.is_empty() {
+                pdf_para(&mut pdf, &mut y, d, 9.5, false, C_FG, PL + 8.0, PCW - 8.0);
+            }
+        }
+        if let Some(s) = i["solution"].as_str() {
+            if !s.is_empty() {
+                pdf_para(&mut pdf, &mut y, &format!("Remediation: {s}"), 9.5, false, C_FG, PL + 8.0, PCW - 8.0);
+            }
+        }
+        if let Some(cves) = i["cves"].as_array() {
+            let list: Vec<String> = cves.iter().filter_map(|x| x.as_str()).map(|s| s.to_string()).collect();
+            if !list.is_empty() {
+                pdf_para(&mut pdf, &mut y, &format!("References: {}", list.join(", ")), 8.5, false, C_DIM, PL + 8.0, PCW - 8.0);
+            }
+        }
+        // affected devices
+        if let Some(items) = i["items"].as_array() {
+            if !items.is_empty() {
+                y -= 2.0;
+                let rows: Vec<Vec<PCell>> = items
+                    .iter()
+                    .map(|it| {
+                        let dev = format!("{}  {}", it["ip"].as_str().unwrap_or(""), it["name"].as_str().unwrap_or(""));
+                        vec![
+                            pc(dev),
+                            pc(it["port"].as_u64().map(|p| p.to_string()).unwrap_or_default()),
+                            pc(it["evidence"].as_str().unwrap_or("")),
+                        ]
+                    })
+                    .collect();
+                pdf_table(&mut pdf, &mut y, &[("Device", 170.0), ("Port", 44.0), ("Evidence", 290.0)], rows);
+            }
+        }
+        y -= 6.0;
+    }
+
+    // Findings by device
+    let mut hosts_sorted = r.hosts.clone();
+    hosts_sorted.sort_by_key(|x| x.ip_sort_key());
+    if hosts_sorted.iter().any(|x| !x.findings.is_empty()) {
+        pdf_heading(&mut pdf, &mut y, "Findings by device");
+        for host in &hosts_sorted {
+            if host.findings.is_empty() {
+                continue;
+            }
+            let worst = host.worst().map(|s| s.name()).unwrap_or("INFO");
+            pdf_need(&mut pdf, &mut y, 30.0);
+            let bw = pdf_badge(&mut pdf, PL, y, worst, sev_rgb(worst));
+            pdf.text(PL + bw + 8.0, y, 11.5, true, C_STRONG, &clip(&host.ip, 140.0, 11.5, true));
+            pdf.text(PL + bw + 8.0 + 150.0, y, 10.0, false, C_DIM, &clip(&host_name(host), PCW - bw - 170.0, 10.0, false));
+            y -= 15.0;
+            let mut fs = host.findings.clone();
+            fs.sort_by(|a, b| b.severity.cmp(&a.severity));
+            let rows: Vec<Vec<PCell>> = fs
+                .iter()
+                .map(|f| {
+                    let sv = f.severity.name();
+                    vec![
+                        pbadge(sv, sev_rgb(sv)),
+                        pc(f.title.clone()),
+                        pc(f.port.map(|p| p.to_string()).unwrap_or_default()),
+                        pc(f.evidence.clone().unwrap_or_default()),
+                    ]
+                })
+                .collect();
+            pdf_table(&mut pdf, &mut y, &[("Severity", 66.0), ("Finding", 220.0), ("Port", 40.0), ("Evidence", 178.0)], rows);
+        }
+    }
+
+    // Device inventory
+    pdf_heading(&mut pdf, &mut y, "Device inventory");
+    let inv: Vec<Vec<PCell>> = hosts_sorted
+        .iter()
+        .map(|host| {
+            let ports: Vec<String> = host.open_ports.iter().map(|p| p.port.to_string()).collect();
+            let worst = host.worst().map(|s| s.name()).unwrap_or("—");
+            vec![
+                pc(host.ip.clone()),
+                pc(host_name(host)),
+                pc(classify::type_meta(&host.kind).0),
+                pc(host.os.clone().unwrap_or_default()),
+                pc(ports.join(" ")),
+                if worst == "—" { pc("—") } else { pbadge(worst, sev_rgb(worst)) },
+            ]
+        })
+        .collect();
+    pdf_table(
+        &mut pdf,
+        &mut y,
+        &[("IP", 90.0), ("Name", 120.0), ("Type", 74.0), ("OS", 80.0), ("Open ports", 90.0), ("Risk", 50.0)],
+        inv,
+    );
+
+    // Scope & method
+    pdf_heading(&mut pdf, &mut y, "Scope & method");
+    let scope = format!(
+        "Policy {} · target {} · {} host(s) scanned over {}.",
+        template_name(&r.policy),
+        r.range.clone().or_else(|| r.net.cidr.clone()).unwrap_or_else(|| r.net.label.clone()),
+        r.hosts.len(),
+        dur_human(r.duration)
+    );
+    pdf_para(&mut pdf, &mut y, &scope, 9.5, false, C_FG, PL, PCW);
+    y -= 4.0;
+    pdf_para(&mut pdf, &mut y, REPORT_METHOD_TEXT, 9.0, false, C_DIM, PL, PCW);
+    y -= 8.0;
+    pdf_para(
+        &mut pdf,
+        &mut y,
+        &format!("SherSec {} · generated {} · Non-intrusive safe checks only.", env!("CARGO_PKG_VERSION"), human_dt(now_ms())),
+        8.0,
+        false,
+        C_DIM,
+        PL,
+        PCW,
+    );
+
+    pdf.finish()
+}
+
+const REPORT_METHOD_TEXT: &str = "SherSec performs a non-intrusive assessment. Hosts are discovered with a TCP connect sweep (which also fills the local ARP table); open ports are confirmed with a full TCP connect; service banners are read passively; and read-only service probes (HTTP, SSH key-exchange, SMB and RDP negotiation, SNMP, and Redis/Memcached/Elasticsearch/Docker status) collect configuration facts. Findings come from matching those banners and facts against SherSec's rule set and version database. No credentials are used, no exploit is attempted, and nothing is written to any target. TLS certificate inspection and credentialed checks are out of scope for this build. Treat version-derived findings as indicative: distributions often back-port security fixes without raising the reported version, so confirm before acting.";
+
 fn export_report(stream: TcpStream, r: &Record, fmt: &str) -> std::io::Result<()> {
     let stamp = file_stamp(r.started);
     match fmt {
@@ -1513,7 +1924,7 @@ fn export_report(stream: TcpStream, r: &Record, fmt: &str) -> std::io::Result<()
             send(stream, "200 OK", "text/html; charset=utf-8", report_html(r).as_bytes(), &[("Content-Disposition", &format!("inline; filename=\"{name}\""))])
         }
         _ => {
-            let bytes = crate::pdf::render(&report_lines(r));
+            let bytes = report_pdf(r);
             let name = format!("shersec_{stamp}.pdf");
             send(stream, "200 OK", "application/pdf", &bytes, &[("Content-Disposition", &format!("attachment; filename=\"{name}\""))])
         }
